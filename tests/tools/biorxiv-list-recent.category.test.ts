@@ -22,6 +22,7 @@ vi.mock('@/config/server-config.js', () => ({
   getServerConfig: () => ({
     apiBaseUrl: 'https://api.biorxiv.org',
     europePmcBaseUrl: 'https://www.ebi.ac.uk/europepmc/webservices/rest',
+    clampLimits: true,
   }),
 }));
 
@@ -134,7 +135,10 @@ describe('biorxiv_list_recent — category filtering against the live listing en
     const out = structured(result);
     expect(out.pagination.medrxiv?.total).toBe(177);
     expect(out.preprints.every((p) => p.category === 'hiv aids')).toBe(true);
-    expect(out.notice).toBeUndefined();
+    // Only the rows left past the page qualify it: no ignored-filter notice.
+    expect(out.notice).toBe(
+      "More rows remain past this page on medRxiv (next cursor 3) — pass a server's nextCursor as cursor to continue it.",
+    );
     const rendered = text(result);
     expect(rendered).toContain('**medRxiv:** page offset 0, total 177');
     expect(rendered).toContain('**Category:** hiv aids');
@@ -230,13 +234,15 @@ describe('biorxiv_list_recent — category filtering against the live listing en
     expect(out.pagination).toMatchObject({ biorxiv: { total: 400 }, medrxiv: { total: 250 } });
     expect(out.preprints).toHaveLength(4);
     expect(out.categoryNote).toBeUndefined();
-    expect(out.notice).toBeUndefined();
+    expect(out.notice).toBe(
+      "More rows remain past this page on bioRxiv (next cursor 2) and medRxiv (next cursor 2) — pass a server's nextCursor as cursor to continue it.",
+    );
   });
 
   it('reports each server its own new-preprint count for a shared category', async () => {
     answer({
-      biorxiv: { category: 'pathology', total: 400, newPapers: '312' },
-      medrxiv: { category: 'pathology', total: 250, newPapers: '201' },
+      biorxiv: { category: 'pathology', records: 30, total: 400, newPapers: '312' },
+      medrxiv: { category: 'pathology', records: 30, total: 250, newPapers: '201' },
     });
     const result = await run({ server: 'both', category: 'Pathology' });
 
@@ -360,6 +366,8 @@ describe('biorxiv_list_recent — category filtering against the live listing en
     expect(sentCategories()).toEqual({ biorxiv: null, medrxiv: null });
     const out = structured(result);
     expect(out.preprints).toHaveLength(4);
-    expect(out.notice).toBeUndefined();
+    expect(out.notice).toBe(
+      "More rows remain past this page on bioRxiv (next cursor 2) and medRxiv (next cursor 2) — pass a server's nextCursor as cursor to continue it.",
+    );
   });
 });

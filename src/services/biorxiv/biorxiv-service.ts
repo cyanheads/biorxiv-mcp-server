@@ -1,15 +1,17 @@
 /**
  * @fileoverview BiorxivApiService — wraps api.biorxiv.org endpoints for
- * preprint details (/details), date-range listing (/details with date interval),
- * crosswalk (/pubs, keyed by preprint DOI or by journal DOI), and journal
+ * preprint details (/details), date-range listing (/details with date interval,
+ * or /funder for one funder's ROR ID), crosswalk (/pubs, keyed by preprint DOI
+ * or by journal DOI), and journal
  * publications by publication-date interval (/pubs with date interval, or
  * /publisher for one journal DOI prefix). Owns the
  * category taxonomy and the API's category spelling, and flags a listing whose
  * category filter the API ignored or whose funder ROR ID it does not know. All
  * methods retry with exponential backoff inside the calling tool's deadline,
  * which bounds every attempt and backoff. Parses and normalizes raw JSON into
- * domain types, keeping a record's funder awards but not its misattributed
- * funder names and ROR IDs. Detects HTML error pages, and
+ * domain types, keeping a record's funder awards but not its funder names and
+ * ROR IDs. Retries an HTML error page and an answer without
+ * its `collection` array — an incomplete response, never an empty result — and
  * classifies an origin rate limit (HTTP 429) as its own retryable
  * `rate_limited` condition carrying the parsed `Retry-After` wait — never the
  * upstream response body.
@@ -162,16 +164,17 @@ const MEDRXIV_CATEGORIES = new Set(CATEGORIES.medrxiv.map(apiCategory));
 const UNFILTERED_ECHO = 'all';
 
 /**
- * The listing status — HTTP 200, no collection — for a `funder` ROR ID the API
+ * The `/funder` status — HTTP 200, empty collection — for a ROR ID the API
  * holds no funder record for. Read as an empty page, it would claim the funder
- * posted nothing in the interval.
+ * posted nothing in the interval. A known funder with no rows in the interval,
+ * and a cursor past its last row, answer `no posts found` instead.
  */
 const FUNDER_NOT_FOUND = 'funder value not found';
 
 /**
- * The `/publisher` status — HTTP 200, no rows — for a prefix the API cannot
- * read (`10.755`, `abc`). Read as an empty page, it would claim the publisher
- * published nothing in the interval.
+ * The `/publisher` status — HTTP 200, empty collection — for a prefix the API
+ * cannot read (`10.755`, `abc`). Read as an empty page, it would claim the
+ * publisher published nothing in the interval.
  */
 const PUBLISHER_NOT_RECOGNIZED = 'publisher string not recognized';
 
@@ -238,6 +241,50 @@ function doiPathKey(doi: string): string {
   return `${encodeURIComponent(registrant)}/${suffix.map(encodeURIComponent).join('%252F')}`;
 }
 
+/**
+ * An api.biorxiv.org answer as a reader receives it: `collection` is an array.
+ * The API sends one on every answer, rows or none — an empty interval, a cursor
+ * past the end, a DOI, funder, or publisher it does not know — whatever status
+ * text sits beside it, so a status is read only once the array is established.
+ */
+type Answer<T extends { collection?: unknown }> = T & { collection: NonNullable<T['collection']> };
+
+/**
+ * Reads one api.biorxiv.org response body as an {@link Answer}. An HTML error
+ * page, and a body without a `collection` array (absent, `null`, an object, or
+ * a body that is no JSON object at all), each throw a transient
+ * `ServiceUnavailable` the retry ladder around the read retries. The second is
+ * an incomplete response: read as zero rows, it would report a confirmed empty
+ * result. It carries `upstream_unavailable`, the reason every tool reading the
+ * API fails it with.
+ */
+function readAnswer<T extends { collection?: unknown }>(text: string, url: string): Answer<T> {
+  if (detectHtmlError(text)) {
+    throw serviceUnavailable('api.biorxiv.org returned HTML — likely rate-limited or down.', {
+      url,
+    });
+  }
+  const body: unknown = JSON.parse(text);
+  if (
+    typeof body === 'object' &&
+    body !== null &&
+    Array.isArray((body as { collection?: unknown }).collection)
+  ) {
+    return body as Answer<T>;
+  }
+  throw serviceUnavailable(
+    'api.biorxiv.org sent a response without its collection array, so it was read as incomplete rather than empty.',
+    {
+      reason: 'upstream_unavailable',
+      retryable: true,
+      url,
+      recovery: {
+        hint: 'Retry after a short delay — api.biorxiv.org sent an incomplete response, which shows neither what it holds nor that it holds nothing.',
+      },
+    },
+  );
+}
+
 // ─── Normalization helpers ───────────────────────────────────────────────────
 
 /** An `award` value upstream uses for "no award" — absent, not a grant number. */
@@ -270,8 +317,7 @@ function normalizeRevision(
   if (raw.jatsxml) rev.jatsxmlUrl = raw.jatsxml;
   const abstract = withAbstract ? normalizeUpstreamText(raw.abstract) : undefined;
   if (abstract) rev.abstract = abstract;
-  // Only the awards are kept: upstream replaces each funder's name and ROR ID
-  // with an unrelated organization while leaving the award in place.
+  // Only the awards are kept; records expose no funder name or ROR ID.
   if (Array.isArray(raw.funder)) {
     const awards = new Set<string>();
     for (const { award } of raw.funder) {
@@ -366,8 +412,10 @@ export class BiorxivApiService {
    * Only the latest revision carries `abstract`: upstream repeats the latest
    * revision's abstract on every revision, while title, authors, and date stay
    * per-revision.
-   * Returns an empty collection if the DOI is not found on this server, a DOI
-   * with a second slash included ({@link doiPathKey}); any HTTP 404 rejects.
+   * Returns no revisions when this server answers with an empty collection —
+   * the DOI is not on it, a DOI with a second slash included
+   * ({@link doiPathKey}); an answer without a collection array, and any HTTP
+   * 404, rejects.
    * Throws a retryable `rate_limited` error when the origin returns HTTP 429.
    * `signal` stops the lookup when it aborts — a fan-out leg's own signal, so
    * one leg can be cut short without cancelling the call; it defaults to the
@@ -380,49 +428,32 @@ export class BiorxivApiService {
     ctx: Context,
     signal: AbortSignal = ctx.signal,
   ): Promise<PreprintRevision[]> {
-    const url = `${this.baseUrl}/details/${server}/${doiPathKey(doi)}/0/json`;
-    try {
-      return await retryWithinBudget(
-        async ({ signal, remainingMs }) => {
-          const response = await fetchWithTimeout(url, Math.min(15_000, remainingMs), ctx, {
-            signal,
-            headers: { 'User-Agent': this.userAgent },
-            expectedStatuses: EXPECTED_STATUSES,
-          });
-          const text = await response.text();
-          if (detectHtmlError(text)) {
-            throw serviceUnavailable(
-              'api.biorxiv.org returned HTML — likely rate-limited or down.',
-              { url },
-            );
-          }
-          // Stable: rows with the same rank keep the order upstream listed them in.
-          const collection = ((JSON.parse(text) as RawDetailsResponse).collection ?? []).toSorted(
-            (a, b) => versionRank(a) - versionRank(b),
-          );
-          return collection.map((raw, i) =>
-            normalizeRevision(raw, server, i === collection.length - 1),
-          );
-        },
-        {
-          operation: 'BiorxivApiService.getDetails',
-          context: ctx,
-          baseDelayMs: 500,
-          signal,
-          deadline,
-        },
-      );
-    } catch (err) {
-      rethrowClassified(err);
-    }
+    return await this.request(
+      `${this.baseUrl}/details/${server}/${doiPathKey(doi)}/0/json`,
+      { operation: 'getDetails', attemptMs: 15_000, deadline, signal },
+      ctx,
+      (answer: Answer<RawDetailsResponse>) => {
+        // Stable: rows with the same rank keep the order upstream listed them in.
+        const collection = answer.collection.toSorted((a, b) => versionRank(a) - versionRank(b));
+        return collection.map((raw, i) =>
+          normalizeRevision(raw, server, i === collection.length - 1),
+        );
+      },
+    );
   }
 
   /**
-   * Fetch preprints posted or revised within a date interval from a single server.
-   * `cursor` is an integer offset (0, 30, 60, …). Page size is always 30.
-   * `filters.category` is sent in the API's spelling whatever form the caller
-   * used; `filters.funder` is sent as given, and must already be a bare ROR ID
-   * (`normalizeRorId`). Both are sent when both are set.
+   * Fetch preprints posted or revised within a date interval from a single
+   * server: the `/details` interval listing, or, with `filters.funder` set,
+   * the `/funder` listing of the preprints that funder is linked to, whose
+   * rows carry the same fields plus the funder array their awards come from.
+   * Both serve a 30-row page from `cursor`, a plain row offset, and take no
+   * page-size parameter, so this returns the first `limit` rows of that page,
+   * sliced here before they are normalized; no row is dropped after the slice,
+   * so the rows returned are what a cursor advances by.
+   * `filters.category` is sent as `?category=` in the API's spelling whatever
+   * form the caller used, on either endpoint; `filters.funder` is a `/funder`
+   * path segment, and must already be a bare ROR ID (`normalizeRorId`).
    * Returns listing result with pagination state — `total` counts revision rows,
    * `newPreprints` the preprints first posted in the interval when upstream
    * reports a count — flagged `categoryIgnored` when
@@ -435,61 +466,43 @@ export class BiorxivApiService {
     startDate: string,
     endDate: string,
     cursor: number,
+    limit: number,
     filters: ListingFilters,
     deadline: CallDeadline,
     ctx: Context,
   ): Promise<ListingResult> {
     const { category, funder } = filters;
-    const query = [
-      ...(category ? [`category=${encodeURIComponent(apiCategory(category))}`] : []),
-      ...(funder ? [`funder=${encodeURIComponent(funder)}`] : []),
-    ];
-    let url = `${this.baseUrl}/details/${server}/${startDate}/${endDate}/${cursor}/json`;
-    if (query.length > 0) url += `?${query.join('&')}`;
+    // The /details listing also takes an undocumented ?funder=, but serves a
+    // fraction of the funder's rows and none of their funder arrays.
+    let url = funder
+      ? `${this.baseUrl}/funder/${server}/${startDate}/${endDate}/${encodeURIComponent(funder)}/${cursor}/json`
+      : `${this.baseUrl}/details/${server}/${startDate}/${endDate}/${cursor}/json`;
+    if (category) url += `?category=${encodeURIComponent(apiCategory(category))}`;
 
-    try {
-      return await retryWithinBudget(
-        async ({ signal, remainingMs }) => {
-          const response = await fetchWithTimeout(url, Math.min(20_000, remainingMs), ctx, {
-            signal,
-            headers: { 'User-Agent': this.userAgent },
-            expectedStatuses: EXPECTED_STATUSES,
-          });
-          const text = await response.text();
-          if (detectHtmlError(text)) {
-            throw serviceUnavailable(
-              'api.biorxiv.org returned HTML — likely rate-limited or down.',
-              { url },
-            );
-          }
-          const data = JSON.parse(text) as RawDetailsResponse;
-          const msg = data.messages?.[0];
-          // An empty interval or a cursor past the last page sends no total.
-          const total = parseCount(msg?.total) ?? 0;
-          // Each row keeps its abstract — its preprint's latest-revision abstract,
-          // since no row says whether a later revision exists.
-          const preprints = (data.collection ?? []).map((raw) => normalizeRevision(raw, server));
-          const newPreprints = parseCount(msg?.count_new_papers);
-          const categoryIgnored = !!category && msg?.category === UNFILTERED_ECHO;
-          const funderNotFound = !!funder && msg?.status === FUNDER_NOT_FOUND;
-          return {
-            preprints,
-            pagination: { cursor, total, ...(newPreprints !== undefined && { newPreprints }) },
-            ...(categoryIgnored && { categoryIgnored }),
-            ...(funderNotFound && { funderNotFound }),
-          };
-        },
-        {
-          operation: 'BiorxivApiService.getListing',
-          context: ctx,
-          baseDelayMs: 500,
-          signal: ctx.signal,
-          deadline,
-        },
-      );
-    } catch (err) {
-      rethrowClassified(err);
-    }
+    return await this.request(
+      url,
+      { operation: 'getListing', attemptMs: 20_000, deadline, signal: ctx.signal },
+      ctx,
+      (data: Answer<RawDetailsResponse>): ListingResult => {
+        const msg = data.messages?.[0];
+        // An empty interval or a cursor past the last page sends no total.
+        const total = parseCount(msg?.total) ?? 0;
+        // Each row keeps its abstract — its preprint's latest-revision abstract,
+        // since no row says whether a later revision exists.
+        const preprints = data.collection
+          .slice(0, limit)
+          .map((raw) => normalizeRevision(raw, server));
+        const newPreprints = parseCount(msg?.count_new_papers);
+        const categoryIgnored = !!category && msg?.category === UNFILTERED_ECHO;
+        const funderNotFound = !!funder && msg?.status === FUNDER_NOT_FOUND;
+        return {
+          preprints,
+          pagination: { cursor, total, ...(newPreprints !== undefined && { newPreprints }) },
+          ...(categoryIgnored && { categoryIgnored }),
+          ...(funderNotFound && { funderNotFound }),
+        };
+      },
+    );
   }
 
   /**
@@ -581,45 +594,24 @@ export class BiorxivApiService {
     const url = byPublisher
       ? `${this.baseUrl}/publisher/${encodeURIComponent(source.publisher)}/${startDate}/${endDate}/${cursor}`
       : `${this.baseUrl}/pubs/${source}/${startDate}/${endDate}/${cursor}/json`;
-    try {
-      return await retryWithinBudget(
-        async ({ signal, remainingMs }) => {
-          const response = await fetchWithTimeout(url, Math.min(20_000, remainingMs), ctx, {
-            signal,
-            headers: { 'User-Agent': this.userAgent },
-            expectedStatuses: EXPECTED_STATUSES,
-          });
-          const text = await response.text();
-          if (detectHtmlError(text)) {
-            throw serviceUnavailable(
-              'api.biorxiv.org returned HTML — likely rate-limited or down.',
-              { url },
-            );
-          }
-          const data = JSON.parse(text) as RawPublishedResponse;
-          const rows = (data.collection ?? []).slice(0, limit);
-          const publications = rows.flatMap((record) => normalizePublished(record) ?? []);
-          const total = parseCount(data.messages?.[0]?.total);
-          const publisherNotRecognized =
-            byPublisher && data.messages?.[0]?.status === PUBLISHER_NOT_RECOGNIZED;
-          return {
-            publications,
-            pagination: { cursor, ...(total !== undefined && { total }) },
-            rowCount: rows.length,
-            ...(publisherNotRecognized && { publisherNotRecognized }),
-          };
-        },
-        {
-          operation: 'BiorxivApiService.getPublishedListing',
-          context: ctx,
-          baseDelayMs: 500,
-          signal: ctx.signal,
-          deadline,
-        },
-      );
-    } catch (err) {
-      rethrowClassified(err);
-    }
+    return await this.request(
+      url,
+      { operation: 'getPublishedListing', attemptMs: 20_000, deadline, signal: ctx.signal },
+      ctx,
+      (data: Answer<RawPublishedResponse>): PublishedListingResult => {
+        const rows = data.collection.slice(0, limit);
+        const publications = rows.flatMap((record) => normalizePublished(record) ?? []);
+        const total = parseCount(data.messages?.[0]?.total);
+        const publisherNotRecognized =
+          byPublisher && data.messages?.[0]?.status === PUBLISHER_NOT_RECOGNIZED;
+        return {
+          publications,
+          pagination: { cursor, ...(total !== undefined && { total }) },
+          rowCount: rows.length,
+          ...(publisherNotRecognized && { publisherNotRecognized }),
+        };
+      },
+    );
   }
 
   /**
@@ -634,30 +626,51 @@ export class BiorxivApiService {
     ctx: Context,
     signal: AbortSignal,
   ): Promise<RawPublishedRecord[]> {
-    const url = `${this.baseUrl}/pubs/${server}/${encodedKey}/json`;
+    return await this.request(
+      `${this.baseUrl}/pubs/${server}/${encodedKey}/json`,
+      { operation, attemptMs: 15_000, deadline, signal },
+      ctx,
+      (data: Answer<RawPublishedResponse>) => data.collection,
+    );
+  }
+
+  /**
+   * One api.biorxiv.org read: GET `url` inside the call's retry ladder
+   * ({@link retryWithinBudget}), each attempt bounded at `attemptMs` or what
+   * the budget has left, whichever is less, and stopped by `signal`. `read`
+   * maps the body {@link readAnswer} accepted, so it only ever sees a
+   * `collection` array. An attempt that throws — an HTML page, an incomplete
+   * answer, an HTTP 5xx, a timeout — is retried while the budget lasts, and an
+   * HTTP 429 the ladder gives up on is rethrown as `rate_limited`
+   * ({@link rethrowClassified}).
+   */
+  private async request<T extends { collection?: unknown }, R>(
+    url: string,
+    options: { operation: string; attemptMs: number; deadline: CallDeadline; signal: AbortSignal },
+    ctx: Context,
+    read: (answer: Answer<T>) => R,
+  ): Promise<R> {
     try {
       return await retryWithinBudget(
         async ({ signal, remainingMs }) => {
-          const response = await fetchWithTimeout(url, Math.min(15_000, remainingMs), ctx, {
-            signal,
-            headers: { 'User-Agent': this.userAgent },
-            expectedStatuses: EXPECTED_STATUSES,
-          });
-          const text = await response.text();
-          if (detectHtmlError(text)) {
-            throw serviceUnavailable(
-              'api.biorxiv.org returned HTML — likely rate-limited or down.',
-              { url },
-            );
-          }
-          return (JSON.parse(text) as RawPublishedResponse).collection ?? [];
+          const response = await fetchWithTimeout(
+            url,
+            Math.min(options.attemptMs, remainingMs),
+            ctx,
+            {
+              signal,
+              headers: { 'User-Agent': this.userAgent },
+              expectedStatuses: EXPECTED_STATUSES,
+            },
+          );
+          return read(readAnswer<T>(await response.text(), url));
         },
         {
-          operation: `BiorxivApiService.${operation}`,
+          operation: `BiorxivApiService.${options.operation}`,
           context: ctx,
           baseDelayMs: 500,
-          signal,
-          deadline,
+          signal: options.signal,
+          deadline: options.deadline,
         },
       );
     } catch (err) {

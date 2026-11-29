@@ -5,8 +5,14 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  createMockContext,
+  getEnrichment,
+  type MockContextLogger,
+  runToolContract,
+} from '@cyanheads/mcp-ts-core/testing';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { resetServerConfig } from '@/config/server-config.js';
 import { biorxivListRecentTool } from '@/mcp-server/tools/definitions/biorxiv-list-recent.tool.js';
 import type { ListingResult, PreprintRevision } from '@/services/biorxiv/types.js';
 import { ESCAPED, IDENTIFIERS, UPSTREAM } from '../helpers/markdown-fixtures.js';
@@ -128,6 +134,7 @@ describe('biorxivListRecentTool', () => {
       '2024-01-01',
       '2024-01-31',
       0,
+      30,
       {},
       expect.any(Number),
       expect.anything(),
@@ -444,7 +451,14 @@ describe('biorxivListRecentTool', () => {
     // The failed server has no pagination entry — without failed[] and the notice,
     // this response would be indistinguishable from a complete two-server result
     expect(result.pagination.medrxiv).toBeUndefined();
-    expect(result.failed).toEqual([{ server: 'medrxiv', error: 'medRxiv down' }]);
+    expect(result.failed).toEqual([
+      {
+        server: 'medrxiv',
+        error: 'medRxiv down',
+        reason: 'upstream_unavailable',
+        retryable: true,
+      },
+    ]);
     // A failed server is not an exhausted one
     expect(result.pagination.biorxiv?.exhausted).toBeUndefined();
 
@@ -475,6 +489,91 @@ describe('biorxivListRecentTool', () => {
     expect(text).not.toContain('exhausted');
   });
 
+  describe('a failed leg under server="both" in failed[]', () => {
+    const outage = new McpError(
+      JsonRpcErrorCode.ServiceUnavailable,
+      'Fetch failed for https://api.biorxiv.org/…. Status: 500',
+      { status: 500 },
+    );
+
+    async function both(medrxiv: Error) {
+      mockGetListing.mockImplementation((server: string) =>
+        server === 'biorxiv' ? Promise.resolve(LISTING_RESULT) : Promise.reject(medrxiv),
+      );
+      const result = await runToolContract(
+        biorxivListRecentTool,
+        { start_date: '2024-04-01', end_date: '2024-04-01', server: 'both' } as never,
+        { context: { errors: biorxivListRecentTool.errors } },
+      );
+      const structured = result.structuredContent as {
+        preprints: unknown[];
+        failed: Record<string, unknown>[];
+      };
+      const text = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+      return { result, structured, text };
+    }
+
+    it('carries rate_limited, retryable, and the origin wait on both surfaces', async () => {
+      const limited = rateLimitError(90);
+      const { result, structured, text } = await both(limited);
+
+      expect(result.isError).toBeFalsy();
+      expect(structured.failed).toEqual([
+        {
+          server: 'medrxiv',
+          error: limited.message,
+          reason: 'rate_limited',
+          retryable: true,
+          retryAfter: 90,
+        },
+      ]);
+      expect(structured.preprints).toEqual([PREPRINT]);
+      expect(text).toContain(
+        `**medRxiv:** server did not answer — no records from it are included (${limited.message}; rate_limited, retryable: true, retry after: 90s)`,
+      );
+      expect(text).toContain(PREPRINT.doi);
+    });
+
+    it('carries upstream_unavailable and retryable, with no wait, for an upstream error', async () => {
+      const { result, structured, text } = await both(outage);
+
+      expect(result.isError).toBeFalsy();
+      expect(structured.failed).toEqual([
+        {
+          server: 'medrxiv',
+          error: outage.message,
+          reason: 'upstream_unavailable',
+          retryable: true,
+        },
+      ]);
+      expect(structured.preprints).toEqual([PREPRINT]);
+      expect(text).toContain(
+        `**medRxiv:** server did not answer — no records from it are included (${outage.message}; upstream_unavailable, retryable: true)`,
+      );
+      expect(text).not.toContain('retry after');
+    });
+
+    it('advertises reason and retryable as required and retryAfter as optional', () => {
+      const schema = z.toJSONSchema(biorxivListRecentTool.output) as unknown as {
+        properties: {
+          failed: { items: { properties: Record<string, unknown>; required: string[] } };
+        };
+      };
+      const items = schema.properties.failed.items;
+      expect(items.required).toEqual(['server', 'error', 'reason', 'retryable']);
+      expect(Object.keys(items.properties)).toEqual([
+        'server',
+        'error',
+        'reason',
+        'retryable',
+        'retryAfter',
+      ]);
+      expect(items.properties.reason).toMatchObject({
+        enum: ['upstream_unavailable', 'rate_limited'],
+      });
+    });
+  });
+
   it('keeps the failed server in the notice when the surviving server returns nothing', async () => {
     mockGetListing.mockImplementation((_server: string) =>
       _server === 'biorxiv'
@@ -490,7 +589,14 @@ describe('biorxivListRecentTool', () => {
     const result = await biorxivListRecentTool.handler(input, ctx);
 
     expect(result.preprints).toHaveLength(0);
-    expect(result.failed).toEqual([{ server: 'biorxiv', error: 'bioRxiv down' }]);
+    expect(result.failed).toEqual([
+      {
+        server: 'biorxiv',
+        error: 'bioRxiv down',
+        reason: 'upstream_unavailable',
+        retryable: true,
+      },
+    ]);
     // The zero-result guidance must not overwrite the partial-result qualification:
     // "nothing found" is not an established absence when a server never answered
     const notice = getEnrichment(ctx).notice;
@@ -748,7 +854,14 @@ describe('biorxivListRecentTool', () => {
 
       expect(controller.signal.aborted).toBe(false);
       expect(result.preprints).toEqual([PREPRINT]);
-      expect(result.failed).toEqual([{ server: 'medrxiv', error: 'fetch failed' }]);
+      expect(result.failed).toEqual([
+        {
+          server: 'medrxiv',
+          error: 'fetch failed',
+          reason: 'upstream_unavailable',
+          retryable: true,
+        },
+      ]);
     });
   });
 
@@ -773,6 +886,7 @@ describe('biorxivListRecentTool', () => {
       '2024-01-15',
       '2024-01-15',
       0,
+      30,
       { category: 'Neuroscience' },
       expect.any(Number),
       expect.anything(),
@@ -802,6 +916,7 @@ describe('biorxivListRecentTool', () => {
       '2024-01-15',
       '2024-01-15',
       0,
+      30,
       { category: 'Pathology' },
       expect.any(Number),
       expect.anything(),
@@ -811,6 +926,7 @@ describe('biorxivListRecentTool', () => {
       '2024-01-15',
       '2024-01-15',
       0,
+      30,
       { category: 'Pathology' },
       expect.any(Number),
       expect.anything(),
@@ -1003,11 +1119,18 @@ describe('biorxivListRecentTool', () => {
             }),
       );
       const { structured, lines } = await call({ server: 'both' });
-      expect(structured.failed).toEqual([{ server: 'biorxiv', error: 'bioRxiv down' }]);
+      expect(structured.failed).toEqual([
+        {
+          server: 'biorxiv',
+          error: 'bioRxiv down',
+          reason: 'upstream_unavailable',
+          retryable: true,
+        },
+      ]);
       expect(structured.pagination).toEqual({ medrxiv: { cursor: 0, total: 2, newPreprints: 2 } });
       expect(lines).toContain('**medRxiv:** page offset 0, total 2, 2 new preprints (last page)');
       expect(lines).toContain(
-        '**bioRxiv:** server did not answer — no records from it are included (bioRxiv down)',
+        '**bioRxiv:** server did not answer — no records from it are included (bioRxiv down; upstream_unavailable, retryable: true)',
       );
     });
 
@@ -1034,6 +1157,245 @@ describe('biorxivListRecentTool', () => {
       expect(() =>
         biorxivListRecentTool.output.parse(output({ cursor: 0, total: 9 })),
       ).not.toThrow();
+    });
+  });
+
+  // ── limit ───────────────────────────────────────────────────────────────────
+
+  describe('limit', () => {
+    /** `n` rows for `server`, numbered from `from`. */
+    const rows = (server: 'biorxiv' | 'medrxiv', n: number, from = 0): PreprintRevision[] =>
+      Array.from({ length: n }, (_, i) => ({
+        doi: `10.1101/2026.10.01.${server === 'biorxiv' ? '7' : '2'}${String(from + i).padStart(5, '0')}`,
+        server,
+      }));
+
+    /** Each server serves the rows getListing was asked for, out of `totals[server]`. */
+    function serve(totals: Partial<Record<'biorxiv' | 'medrxiv', number>>) {
+      mockGetListing.mockImplementation(
+        (server: 'biorxiv' | 'medrxiv', _s: string, _e: string, cursor: number, limit: number) => {
+          const total = totals[server] ?? 0;
+          return Promise.resolve({
+            preprints: rows(server, Math.max(0, Math.min(limit, 30, total - cursor)), cursor),
+            pagination: { cursor, total },
+          });
+        },
+      );
+    }
+
+    async function call(args: Record<string, unknown>) {
+      const result = await runToolContract(
+        biorxivListRecentTool,
+        { start_date: '2026-10-01', end_date: '2026-10-07', ...args } as never,
+        { context: { errors: biorxivListRecentTool.errors } },
+      );
+      const structured = result.structuredContent as {
+        preprints: { doi: string }[];
+        pagination: Record<string, { cursor: number; total: number; nextCursor?: number }>;
+        notice?: string;
+        truncated?: boolean;
+        shown?: number;
+        cap?: number;
+        error?: { code: number; message: string };
+      };
+      const text = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+      return { result, structured, text };
+    }
+
+    /** The `limit` property as tools/list advertises it. */
+    const advertisedLimit = () =>
+      (
+        z.toJSONSchema(biorxivListRecentTool.input, { io: 'input' }) as unknown as {
+          properties: { limit: Record<string, unknown> & { description: string } };
+        }
+      ).properties.limit;
+
+    it('defaults to 30, today’s page, and passes it to each server', async () => {
+      expect(
+        biorxivListRecentTool.input.parse({ start_date: '2026-10-01', end_date: '2026-10-07' })
+          .limit,
+      ).toBe(30);
+      serve({ biorxiv: 1460, medrxiv: 118 });
+      const { structured } = await call({ server: 'both' });
+      expect(mockGetListing.mock.calls.map((c) => c[4])).toEqual([30, 30]);
+      expect(structured.pagination).toEqual({
+        biorxiv: { cursor: 0, total: 1460, nextCursor: 30 },
+        medrxiv: { cursor: 0, total: 118, nextCursor: 30 },
+      });
+    });
+
+    it('limit 5 under server="both" serves 5 rows per server and continues each at 5', async () => {
+      serve({ biorxiv: 1460, medrxiv: 118 });
+      const { result, structured, text } = await call({ server: 'both', limit: 5 });
+
+      expect(result.isError).toBeFalsy();
+      expect(mockGetListing).toHaveBeenCalledTimes(2);
+      for (const server of ['biorxiv', 'medrxiv']) {
+        expect(mockGetListing).toHaveBeenCalledWith(
+          server,
+          '2026-10-01',
+          '2026-10-07',
+          0,
+          5,
+          {},
+          expect.any(Number),
+          expect.anything(),
+        );
+      }
+      expect(structured.preprints).toHaveLength(10);
+      expect(structured.pagination).toEqual({
+        biorxiv: { cursor: 0, total: 1460, nextCursor: 5 },
+        medrxiv: { cursor: 0, total: 118, nextCursor: 5 },
+      });
+      const continuation =
+        "More rows remain past this page on bioRxiv (next cursor 5) and medRxiv (next cursor 5) — pass a server's nextCursor as cursor to continue it.";
+      expect(structured).toMatchObject({ truncated: true, shown: 10, cap: 10 });
+      expect(structured.notice).toBe(continuation);
+      expect(text).toContain(`> ${continuation}`);
+      expect(text).toContain('**truncated:** true\n**shown:** 10\n**cap:** 10');
+      expect(text).toContain('**bioRxiv:** page offset 0, total 1460 — next cursor: 5');
+      expect(text).toContain('## Preprints (10 shown)');
+    });
+
+    it('advances from a cursor that is no multiple of 30 by the rows served', async () => {
+      serve({ biorxiv: 20 });
+      const first = await call({ server: 'biorxiv', cursor: 7, limit: 7 });
+      expect(first.structured.pagination.biorxiv).toEqual({ cursor: 7, total: 20, nextCursor: 14 });
+
+      const last = await call({ server: 'biorxiv', cursor: 14, limit: 7 });
+      expect(last.structured.preprints).toHaveLength(6);
+      expect(last.structured.pagination.biorxiv).toEqual({ cursor: 14, total: 20 });
+      expect(last.text).toContain('**bioRxiv:** page offset 14, total 20 (last page)');
+    });
+
+    it('tells a "both" caller to continue the one server with rows left on its own', async () => {
+      serve({ biorxiv: 1460, medrxiv: 3 });
+      const { structured } = await call({ server: 'both', limit: 5 });
+      expect(structured.pagination.medrxiv).toEqual({ cursor: 0, total: 3 });
+      expect(structured).toMatchObject({ truncated: true, shown: 8, cap: 10 });
+      expect(structured.notice).toBe(
+        'More rows remain past this page on bioRxiv (next cursor 5) — pass that nextCursor as cursor with server set to "biorxiv" to continue it.',
+      );
+    });
+
+    it('caps a single-server page at one server’s rows', async () => {
+      serve({ biorxiv: 1460 });
+      const { structured } = await call({ server: 'biorxiv', limit: 5 });
+      expect(structured).toMatchObject({ truncated: true, shown: 5, cap: 5 });
+      expect(structured.notice).toBe(
+        "More rows remain past this page on bioRxiv (next cursor 5) — pass a server's nextCursor as cursor to continue it.",
+      );
+    });
+
+    it('discloses no truncation when every server is on its last page', async () => {
+      serve({ biorxiv: 3, medrxiv: 2 });
+      const { result, structured } = await call({ server: 'both', limit: 5 });
+      expect(result.isError).toBeFalsy();
+      expect(structured.preprints).toHaveLength(5);
+      for (const key of ['truncated', 'shown', 'cap', 'notice']) {
+        expect(structured).not.toHaveProperty(key);
+      }
+    });
+
+    it('composes the continuation with the other notices into one string', async () => {
+      mockGetListing.mockImplementation((server: string) =>
+        server === 'biorxiv'
+          ? Promise.resolve({
+              preprints: rows('biorxiv', 5),
+              pagination: { cursor: 0, total: 1460 },
+            })
+          : Promise.reject(new Error('medRxiv down')),
+      );
+      const { structured } = await call({ server: 'both', limit: 5 });
+      expect(structured.notice).toBe(
+        'medRxiv did not answer, so this result set is partial — it holds no medRxiv records. See failed[] for the error and retry to include them. More rows remain past this page on bioRxiv (next cursor 5) — pass that nextCursor as cursor with server set to "biorxiv" to continue it.',
+      );
+      expect(structured).toMatchObject({ truncated: true, shown: 5, cap: 10 });
+    });
+
+    it('serves a limit above 30 as 30 per server, saying so on both surfaces', async () => {
+      serve({ biorxiv: 1460, medrxiv: 118 });
+      const { structured, text } = await call({ server: 'both', limit: 100 });
+
+      expect(mockGetListing.mock.calls.map((c) => c[4])).toEqual([30, 30]);
+      expect(structured.preprints).toHaveLength(60);
+      const clampNotice =
+        'A limit of 100 is above the 30-row page api.biorxiv.org serves, so this page holds up to 30 rows per server.';
+      expect(structured.notice).toContain(clampNotice);
+      expect(text).toContain(clampNotice);
+      expect(structured).toMatchObject({ truncated: true, shown: 60, cap: 60 });
+    });
+
+    it('logs one Clamped limit line for a limit above 30, and none for 30', async () => {
+      serve({ biorxiv: 1460 });
+      const clampLines = async (limit: number) => {
+        const ctx = createMockContext({ errors: biorxivListRecentTool.errors });
+        const input = biorxivListRecentTool.input.parse({
+          start_date: '2026-10-01',
+          end_date: '2026-10-07',
+          server: 'biorxiv',
+          limit,
+        });
+        await biorxivListRecentTool.handler(input, ctx);
+        return (ctx.log as MockContextLogger).calls
+          .filter((c) => c.msg === 'Clamped limit')
+          .map((c) => c.data);
+      };
+      expect(await clampLines(31)).toEqual([
+        { tool: 'biorxiv_list_recent', input: 'limit', requested: 31, applied: 30 },
+      ]);
+      expect(await clampLines(30)).toEqual([]);
+    });
+
+    it.each([0, -1, 2.5])('rejects limit %j as -32602 before any upstream call', async (limit) => {
+      const { result, structured } = await call({ server: 'biorxiv', limit });
+      expect(result.isError).toBe(true);
+      expect(structured.error?.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(structured.error?.message).toContain('limit');
+      expect(mockGetListing).not.toHaveBeenCalled();
+    });
+
+    it('advertises limit with its default and minimum but no maximum while clamping (the default)', () => {
+      const limit = advertisedLimit();
+      expect(limit).toMatchObject({ type: 'integer', minimum: 1, default: 30 });
+      expect(limit).not.toHaveProperty('maximum');
+      expect(limit.description).toContain('a larger value is served as 30');
+    });
+
+    describe('with BIORXIV_CLAMP_LIMITS=false', () => {
+      const saved = process.env.BIORXIV_CLAMP_LIMITS;
+      beforeEach(() => {
+        process.env.BIORXIV_CLAMP_LIMITS = 'false';
+        resetServerConfig();
+      });
+      afterEach(() => {
+        if (saved === undefined) delete process.env.BIORXIV_CLAMP_LIMITS;
+        else process.env.BIORXIV_CLAMP_LIMITS = saved;
+        resetServerConfig();
+      });
+
+      it('advertises maximum 30 and rejects 31 as -32602 naming the field, before any upstream call', async () => {
+        expect(advertisedLimit()).toMatchObject({
+          type: 'integer',
+          minimum: 1,
+          maximum: 30,
+          default: 30,
+        });
+        expect(advertisedLimit().description).toContain('At most 30 per server');
+        // The tool description is static, so it states no clamp rule of either mode.
+        expect(biorxivListRecentTool.description).not.toMatch(/larger limit/);
+        const { structured } = await call({ server: 'biorxiv', limit: 31 });
+        expect(structured.error?.code).toBe(JsonRpcErrorCode.InvalidParams);
+        expect(structured.error?.message).toContain('limit');
+        expect(mockGetListing).not.toHaveBeenCalled();
+      });
+
+      it('serves limit 30, the cap, with no clamp sentence', async () => {
+        serve({ biorxiv: 1460 });
+        const { structured } = await call({ server: 'biorxiv', limit: 30 });
+        expect(mockGetListing.mock.calls.map((c) => c[4])).toEqual([30]);
+        expect(structured.notice).not.toContain('above the 30-row page');
+      });
     });
   });
 
@@ -1172,7 +1534,14 @@ describe('biorxivListRecentTool', () => {
         );
         const { result, structured, text } = await call({ server: 'both', include_abstract });
         expect(result.isError).toBeFalsy();
-        expect(structured.failed).toEqual([{ server: 'medrxiv', error: 'medRxiv down' }]);
+        expect(structured.failed).toEqual([
+          {
+            server: 'medrxiv',
+            error: 'medRxiv down',
+            reason: 'upstream_unavailable',
+            retryable: true,
+          },
+        ]);
         expect(structured.pagination).toEqual({ biorxiv: { cursor: 0, total: 1 } });
         expect(structured.notice).toMatch(/medRxiv did not answer/);
         expect(structured.preprints).toEqual([include_abstract ? FULL : WITHOUT_ABSTRACT]);

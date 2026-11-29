@@ -14,9 +14,11 @@ import {
   createFetchMock,
   createMockContext,
   getEnrichment,
+  type MockContextLogger,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { resetServerConfig } from '@/config/server-config.js';
 import { biorxivListPublishedVersionsTool as listTool } from '@/mcp-server/tools/definitions/biorxiv-list-published-versions.tool.js';
 import type { PublishedListingResult, PublishedVersion } from '@/services/biorxiv/types.js';
 import { ESCAPED, IDENTIFIERS, UPSTREAM } from '../helpers/markdown-fixtures.js';
@@ -85,6 +87,14 @@ function perServer(
     const answer = answers[server];
     return answer instanceof Error ? Promise.reject(answer) : Promise.resolve(answer);
   };
+}
+
+/** The `limit` property as tools/list advertises it. */
+function advertisedLimit(): Record<string, unknown> {
+  const schema = z.toJSONSchema(listTool.input, { io: 'input' }) as unknown as {
+    properties: { limit: Record<string, unknown> };
+  };
+  return schema.properties.limit;
 }
 
 async function call(args: Record<string, unknown>) {
@@ -343,6 +353,11 @@ describe('biorxivListPublishedVersionsTool', () => {
       expect(structured.publications).toHaveLength(99);
       expect(structured.pagination.biorxiv).toEqual({ cursor: 100, total: 449, nextCursor: 200 });
       expect(text).toContain('**bioRxiv:** page offset 100, total 449 — next cursor: 200');
+      // The count joins the continuation guidance rather than replacing it.
+      const notice =
+        "bioRxiv listed 1 row on this page without a preprint DOI; it is not shown. More rows remain past this page on bioRxiv (next cursor 200) — pass a server's nextCursor as cursor to continue it.";
+      expect(structured).toMatchObject({ truncated: true, shown: 99, cap: 100, notice });
+      expect(text).toContain(`> ${notice}`);
     });
 
     it('advances a 25-row slice past every row it served, the dropped one included', async () => {
@@ -375,6 +390,69 @@ describe('biorxivListPublishedVersionsTool', () => {
       expect(structured.pagination.biorxiv).toEqual({ cursor: 400, total: 401 });
       expect(structured.notice ?? '').not.toMatch(/past the last row/);
       expect(text).toContain('**bioRxiv:** page offset 400, total 401 (last page)');
+    });
+
+    it('names the one dropped row of a one-row interval on both surfaces, keeping the upstream total', async () => {
+      const { preprint_doi: _dropped, ...noPreprint } = PUBS_ROW_64898;
+      upstream(0, [noPreprint], '1');
+
+      const { result, structured, text } = await call({ server: 'biorxiv' });
+      expect(result.isError).toBeFalsy();
+      expect(structured.publications).toEqual([]);
+      expect(structured.pagination.biorxiv).toEqual({ cursor: 0, total: 1 });
+      const notice = 'bioRxiv listed 1 row on this page without a preprint DOI; it is not shown.';
+      expect(structured.notice).toBe(notice);
+      expect(structured).not.toHaveProperty('truncated');
+      expect(text).toContain(`> ${notice}`);
+      expect(text).toContain('**bioRxiv:** page offset 0, total 1 (last page)');
+    });
+  });
+
+  describe('the dropped-row count beside the other notices', () => {
+    /** A page of `publications` from `rowCount` upstream rows: the difference had no preprint DOI. */
+    const dropped = (
+      publications: PublishedVersion[],
+      rowCount: number,
+      cursor: number,
+      total: number,
+    ): PublishedListingResult => ({ ...page(publications, cursor, total), rowCount });
+
+    it('counts each server on its own and joins them in one sentence', async () => {
+      mockGetPublishedListing.mockImplementation(
+        perServer({
+          biorxiv: dropped(rows(2), 3, 0, 3),
+          medrxiv: dropped([MEDRXIV_PUB], 3, 0, 3),
+        }),
+      );
+      const { structured, text } = await call({});
+      const notice =
+        'bioRxiv listed 1 row and medRxiv listed 2 rows on this page without a preprint DOI; they are not shown.';
+      expect(structured.notice).toBe(notice);
+      expect(structured.pagination).toEqual({
+        biorxiv: { cursor: 0, total: 3 },
+        medrxiv: { cursor: 0, total: 3 },
+      });
+      expect(text).toContain(`> ${notice}`);
+    });
+
+    it('follows the failed-server sentence and precedes the continuation in the truncated guidance', async () => {
+      mockGetPublishedListing.mockImplementation(
+        perServer({ biorxiv: new Error('bioRxiv down'), medrxiv: dropped(rows(4), 5, 0, 103) }),
+      );
+      const { structured, text } = await call({ limit: 5 });
+      const notice =
+        'bioRxiv did not answer, so this result set is partial — it holds no bioRxiv publications. See failed[] for the error and retry to include them. medRxiv listed 1 row on this page without a preprint DOI; it is not shown. More rows remain past this page on medRxiv (next cursor 5) — pass that nextCursor as cursor with server set to "medrxiv" to continue it.';
+      expect(structured).toMatchObject({ truncated: true, shown: 4, cap: 10, notice });
+      expect(structured.pagination.medrxiv).toEqual({ cursor: 0, total: 103, nextCursor: 5 });
+      expect(text).toContain(`> ${notice}`);
+    });
+
+    it('joins the limit-cap sentence', async () => {
+      mockGetPublishedListing.mockResolvedValue(dropped(rows(99), 100, 0, 100));
+      const { structured } = await call({ server: 'biorxiv', limit: 150 });
+      expect(structured.notice).toBe(
+        'A limit of 150 is above the 100-row page api.biorxiv.org serves, so this page holds up to 100 rows per server. bioRxiv listed 1 row on this page without a preprint DOI; it is not shown.',
+      );
     });
   });
 
@@ -582,7 +660,7 @@ describe('biorxivListPublishedVersionsTool', () => {
       expect(structured).toMatchObject({ shown: 200, cap: 200 });
     });
 
-    it.each([0, 1001, -25, 2.5])(
+    it.each([0, -25, 2.5])(
       'rejects limit %j at the schema as -32602 naming the field, before any upstream call',
       async (limit) => {
         const { result } = await call({ limit });
@@ -593,6 +671,65 @@ describe('biorxivListPublishedVersionsTool', () => {
         expect(http.calls).toHaveLength(0);
       },
     );
+
+    it('logs one Clamped limit line for a limit above 100, and none for 100', async () => {
+      const clampLines = async (limit: number) => {
+        const ctx = createMockContext({ errors: listTool.errors });
+        await listTool.handler(listTool.input.parse({ ...WEEK, limit }), ctx);
+        return (ctx.log as MockContextLogger).calls
+          .filter((c) => c.msg === 'Clamped limit')
+          .map((c) => c.data);
+      };
+      expect(await clampLines(1000)).toEqual([
+        { tool: 'biorxiv_list_published_versions', input: 'limit', requested: 1000, applied: 100 },
+      ]);
+      expect(await clampLines(100)).toEqual([]);
+    });
+
+    it('advertises limit with its default and minimum but no maximum while clamping (the default)', () => {
+      const limit = advertisedLimit();
+      expect(limit).toMatchObject({ type: 'integer', minimum: 1, default: 25 });
+      expect(limit).not.toHaveProperty('maximum');
+      expect(limit.description).toContain('a larger value is served as 100 rows per server');
+    });
+
+    describe('with BIORXIV_CLAMP_LIMITS=false', () => {
+      const saved = process.env.BIORXIV_CLAMP_LIMITS;
+      beforeEach(() => {
+        process.env.BIORXIV_CLAMP_LIMITS = 'false';
+        resetServerConfig();
+      });
+      afterEach(() => {
+        if (saved === undefined) delete process.env.BIORXIV_CLAMP_LIMITS;
+        else process.env.BIORXIV_CLAMP_LIMITS = saved;
+        resetServerConfig();
+      });
+
+      it('advertises maximum 100 and rejects 101 as -32602 naming the field, before any upstream call', async () => {
+        expect(advertisedLimit()).toMatchObject({
+          type: 'integer',
+          minimum: 1,
+          maximum: 100,
+          default: 25,
+        });
+        expect(advertisedLimit().description).toContain(
+          'At most 100 per server, the page api.biorxiv.org serves.',
+        );
+        const { result } = await call({ limit: 101 });
+        const error = (result.structuredContent as { error: { code: number; message: string } })
+          .error;
+        expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+        expect(error.message).toContain('limit');
+        expect(http.calls).toHaveLength(0);
+      });
+
+      it('serves limit 100, the cap, with no cap sentence', async () => {
+        const { result, structured } = await call({ limit: 100 });
+        expect(result.isError).toBeFalsy();
+        expect(served(structured, 'biorxiv')).toEqual(dois('biorxiv', 0, 100));
+        expect(structured.notice).not.toMatch(/100-row page/);
+      });
+    });
 
     it('limit 1, the floor, serves one row per server and continues at cursor 1, on both surfaces', async () => {
       const { result, structured, text } = await call({ limit: 1 });
@@ -723,13 +860,22 @@ describe('biorxivListPublishedVersionsTool', () => {
       expect.any(Number),
       expect.anything(),
     );
-    expect(structured.failed).toEqual([{ server: 'biorxiv', error: 'bioRxiv down' }]);
+    expect(structured.failed).toEqual([
+      {
+        server: 'biorxiv',
+        error: 'bioRxiv down',
+        reason: 'upstream_unavailable',
+        retryable: true,
+      },
+    ]);
     expect(structured.pagination).toEqual({ medrxiv: { cursor: 0, total: 103, nextCursor: 5 } });
     // Both servers were queried, so the page could have held 5 rows from each.
     expect(structured).toMatchObject({ truncated: true, shown: 5, cap: 10 });
-    // A failed server keeps the general wording: retrying "both" is how it gets included.
+    // The one continuing server is named even beside a failed one: continuing at
+    // "both" would start the failed server at the other's cursor, past rows it
+    // never served. Retrying at this page's cursor is what includes it.
     expect(structured.notice).toBe(
-      "bioRxiv did not answer, so this result set is partial — it holds no bioRxiv publications. See failed[] for the error and retry to include them. More rows remain past this page on medRxiv (next cursor 5) — pass a server's nextCursor as cursor to continue it.",
+      'bioRxiv did not answer, so this result set is partial — it holds no bioRxiv publications. See failed[] for the error and retry to include them. More rows remain past this page on medRxiv (next cursor 5) — pass that nextCursor as cursor with server set to "medrxiv" to continue it.',
     );
   });
 
@@ -741,12 +887,64 @@ describe('biorxivListPublishedVersionsTool', () => {
     );
     const { result, structured, text } = await call({});
     expect(result.isError).toBeFalsy();
-    expect(structured.failed).toEqual([{ server: 'biorxiv', error: 'bioRxiv down' }]);
+    expect(structured.failed).toEqual([
+      {
+        server: 'biorxiv',
+        error: 'bioRxiv down',
+        reason: 'upstream_unavailable',
+        retryable: true,
+      },
+    ]);
     expect(structured.pagination).toEqual({ medrxiv: { cursor: 0, total: 1 } });
     expect(structured.notice).toMatch(/bioRxiv did not answer, so this result set is partial/);
     expect(text).toContain(
-      '**bioRxiv:** server did not answer — no publications from it are included (bioRxiv down)',
+      '**bioRxiv:** server did not answer — no publications from it are included (bioRxiv down; upstream_unavailable, retryable: true)',
     );
+  });
+
+  it('carries rate_limited, retryable, and the origin wait for a rate-limited server on both surfaces', async () => {
+    const limited = rateLimitError(90);
+    mockGetPublishedListing.mockImplementation(
+      perServer({ biorxiv: page([PUBLISHED_64898], 0, 1), medrxiv: limited }),
+    );
+    const { result, structured, text } = await call({});
+    expect(result.isError).toBeFalsy();
+    expect(structured.failed).toEqual([
+      {
+        server: 'medrxiv',
+        error: limited.message,
+        reason: 'rate_limited',
+        retryable: true,
+        retryAfter: 90,
+      },
+    ]);
+    expect(structured.publications.map((p) => p.preprintDoi)).toEqual([
+      PUBLISHED_64898.preprintDoi,
+    ]);
+    expect(text).toContain(
+      `**medRxiv:** server did not answer — no publications from it are included (${limited.message}; rate_limited, retryable: true, retry after: 90s)`,
+    );
+    expect(text).toContain(PUBLISHED_64898.preprintDoi);
+  });
+
+  it('advertises reason and retryable as required and retryAfter as optional in failed[]', () => {
+    const schema = z.toJSONSchema(listTool.output) as unknown as {
+      properties: {
+        failed: { items: { properties: Record<string, unknown>; required: string[] } };
+      };
+    };
+    const items = schema.properties.failed.items;
+    expect(items.required).toEqual(['server', 'error', 'reason', 'retryable']);
+    expect(Object.keys(items.properties)).toEqual([
+      'server',
+      'error',
+      'reason',
+      'retryable',
+      'retryAfter',
+    ]);
+    expect(items.properties.reason).toMatchObject({
+      enum: ['upstream_unavailable', 'rate_limited'],
+    });
   });
 
   it('keeps the partial qualification when the answering server is empty too', async () => {

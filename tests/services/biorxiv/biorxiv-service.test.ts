@@ -46,7 +46,9 @@ type RetryFn = (
  */
 const retry = vi.hoisted(() => ({ impl: undefined as RetryFn | undefined }));
 
-vi.mock('@cyanheads/mcp-ts-core/utils', () => ({
+// Partial: the tool definitions imported below also load the module's other exports.
+vi.mock('@cyanheads/mcp-ts-core/utils', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@cyanheads/mcp-ts-core/utils')>()),
   fetchWithTimeout: (...args: unknown[]) => mockFetch(...args),
   withRetry: ((fn, options) =>
     retry.impl
@@ -120,7 +122,7 @@ const API_CALLS = {
   getDetails: (s: BiorxivApiService, ctx: Ctx, deadline = startCallDeadline()) =>
     s.getDetails('10.1101/2024.01.15.575123', 'biorxiv', deadline, ctx),
   getListing: (s: BiorxivApiService, ctx: Ctx, deadline = startCallDeadline()) =>
-    s.getListing('biorxiv', '2024-01-01', '2024-01-31', 0, {}, deadline, ctx),
+    s.getListing('biorxiv', '2024-01-01', '2024-01-31', 0, 30, {}, deadline, ctx),
   getPublishedListing: (s: BiorxivApiService, ctx: Ctx, deadline = startCallDeadline()) =>
     s.getPublishedListing('biorxiv', '2026-09-01', '2026-09-07', 0, 25, deadline, ctx),
   getPublishedVersion: (s: BiorxivApiService, ctx: Ctx, deadline = startCallDeadline()) =>
@@ -663,6 +665,7 @@ describe('BiorxivApiService', () => {
         '2024-01-01',
         '2024-01-31',
         0,
+        30,
         {},
         startCallDeadline(),
         ctx,
@@ -686,6 +689,7 @@ describe('BiorxivApiService', () => {
         '2024-01-01',
         '2024-01-31',
         0,
+        30,
         {},
         startCallDeadline(),
         ctx,
@@ -705,6 +709,7 @@ describe('BiorxivApiService', () => {
         '2024-01-01',
         '2024-01-31',
         0,
+        30,
         {},
         startCallDeadline(),
         ctx,
@@ -712,19 +717,17 @@ describe('BiorxivApiService', () => {
       expect(result.pagination.total).toBe(0);
     });
 
-    it('returns empty preprints when collection is absent', async () => {
+    it('rejects an answer without a collection as incomplete, never an empty page', async () => {
       mockFetch.mockResolvedValue(makeResponse({ messages: [{ total: 0, cursor: 0 }] }));
       const ctx = createMockContext();
-      const result = await service.getListing(
-        'biorxiv',
-        '2024-01-01',
-        '2024-01-31',
-        0,
-        {},
-        startCallDeadline(),
-        ctx,
-      );
-      expect(result.preprints).toHaveLength(0);
+      const err = await service
+        .getListing('biorxiv', '2024-01-01', '2024-01-31', 0, 30, {}, startCallDeadline(), ctx)
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(McpError);
+      expect(err).toMatchObject({
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: { reason: 'upstream_unavailable', retryable: true },
+      });
     });
 
     it('passes cursor offset to the URL', async () => {
@@ -736,6 +739,7 @@ describe('BiorxivApiService', () => {
         'biorxiv',
         '2024-01-01',
         '2024-01-31',
+        30,
         30,
         {},
         startCallDeadline(),
@@ -754,12 +758,35 @@ describe('BiorxivApiService', () => {
         '2024-01-01',
         '2024-01-31',
         0,
+        30,
         { category: 'Neuroscience' },
         startCallDeadline(),
         ctx,
       );
       const calledUrl = (mockFetch.mock.calls[0] as string[])[0];
       expect(calledUrl).toContain('category=neuroscience');
+    });
+
+    it.each<[string, { category?: string }, string]>([
+      ['an unfiltered listing', {}, '/details/biorxiv/2024-01-01/2024-01-31/60/json'],
+      [
+        'a category-only listing',
+        { category: 'Neuroscience' },
+        '/details/biorxiv/2024-01-01/2024-01-31/60/json?category=neuroscience',
+      ],
+    ])('reads %s from /details, with the cursor in the path', async (_label, filters, path) => {
+      mockFetch.mockResolvedValue(makeResponse({ messages: [{ total: 5 }], collection: [] }));
+      await service.getListing(
+        'biorxiv',
+        '2024-01-01',
+        '2024-01-31',
+        60,
+        30,
+        filters,
+        startCallDeadline(),
+        createMockContext(),
+      );
+      expect((mockFetch.mock.calls[0] as string[])[0]).toBe(`https://api.biorxiv.org${path}`);
     });
 
     it('keeps every row its abstract and sets its server from the queried server', async () => {
@@ -779,6 +806,7 @@ describe('BiorxivApiService', () => {
         '2025-03-04',
         '2025-03-04',
         0,
+        30,
         {},
         startCallDeadline(),
         createMockContext(),
@@ -794,12 +822,14 @@ describe('BiorxivApiService', () => {
           '2026-10-01',
           '2026-10-07',
           cursor,
+          30,
           filters,
           startCallDeadline(),
           createMockContext(),
         );
 
-      // Live envelopes (2026-10-29), keyed by the filters each listing applied.
+      // Live envelopes (2026-10-29; the funder ones from /funder, 2026-11-29), keyed by
+      // the filters each listing applied.
       it.each<
         [
           string,
@@ -866,11 +896,27 @@ describe('BiorxivApiService', () => {
           { cursor: 0, total: 46, newPreprints: 42 },
         ],
         [
-          'a funder whose rows are all revisions ("0")',
+          'a page whose rows are all revisions ("0")',
           'biorxiv',
-          { funder: '01cwqze88' },
+          {},
           { status: 'ok', category: 'all', cursor: 0, count: 9, count_new_papers: '0', total: '9' },
           { cursor: 0, total: 9, newPreprints: 0 },
+        ],
+        [
+          'a funder',
+          'biorxiv',
+          { funder: '01cwqze88' },
+          {
+            status: 'ok',
+            category: 'all',
+            interval: '2026-10-01:2026-10-07',
+            funder: 'National Institutes of Health : https://ror.org/01cwqze88',
+            cursor: 0,
+            count: 30,
+            count_new_papers: '50',
+            total: '73',
+          },
+          { cursor: 0, total: 73, newPreprints: 50 },
         ],
         [
           'a category and funder together',
@@ -879,12 +925,14 @@ describe('BiorxivApiService', () => {
           {
             status: 'ok',
             category: 'neuroscience',
+            interval: '2026-10-01:2026-10-07',
+            funder: 'National Institutes of Health : https://ror.org/01cwqze88',
             cursor: 0,
-            count: 13,
-            count_new_papers: '0',
-            total: '13',
+            count: 12,
+            count_new_papers: '10',
+            total: '12',
           },
-          { cursor: 0, total: 13, newPreprints: 0 },
+          { cursor: 0, total: 12, newPreprints: 10 },
         ],
       ])('reads count_new_papers on %s', async (_label, server, filters, message, pagination) => {
         mockFetch.mockResolvedValue(makeResponse({ messages: [message], collection: [] }));
@@ -930,7 +978,9 @@ describe('BiorxivApiService', () => {
 
       it('omits newPreprints past the last page, where upstream sends neither count', async () => {
         // Live shape for an empty interval and for a cursor past the last page.
-        mockFetch.mockResolvedValue(makeResponse({ messages: [{ status: 'no posts found' }] }));
+        mockFetch.mockResolvedValue(
+          makeResponse({ messages: [{ status: 'no posts found' }], collection: [] }),
+        );
         expect((await listing('medrxiv', 300)).pagination).toEqual({ cursor: 300, total: 0 });
       });
     });
@@ -939,8 +989,98 @@ describe('BiorxivApiService', () => {
       mockFetch.mockResolvedValue(makeHtmlResponse());
       const ctx = createMockContext();
       await expect(
-        service.getListing('biorxiv', '2024-01-01', '2024-01-31', 0, {}, startCallDeadline(), ctx),
+        service.getListing(
+          'biorxiv',
+          '2024-01-01',
+          '2024-01-31',
+          0,
+          30,
+          {},
+          startCallDeadline(),
+          ctx,
+        ),
       ).rejects.toMatchObject({ code: JsonRpcErrorCode.ServiceUnavailable });
+    });
+
+    describe('limit', () => {
+      /** A full 30-row upstream page, numbered from `from`. */
+      const page = (n: number, from = 0) =>
+        Array.from({ length: n }, (_, i) => ({
+          doi: `10.1101/2026.10.01.${String(700_000 + from + i)}`,
+          title: `Row ${from + i}`,
+          version: '1',
+        }));
+      const envelope = (cursor: number, rows: unknown[]) =>
+        makeResponse({
+          messages: [
+            {
+              status: 'ok',
+              category: 'all',
+              cursor: cursor === 0 ? 0 : String(cursor),
+              count: rows.length,
+              count_new_papers: '1092',
+              total: '1460',
+            },
+          ],
+          collection: rows,
+        });
+      const listing = (cursor: number, limit: number, filters = {}) =>
+        service.getListing(
+          'biorxiv',
+          '2026-10-01',
+          '2026-10-07',
+          cursor,
+          limit,
+          filters,
+          startCallDeadline(),
+          createMockContext(),
+        );
+
+      it('serves the first `limit` rows of the page upstream sends from the cursor, keeping the interval counts', async () => {
+        mockFetch.mockResolvedValue(envelope(7, page(30, 7)));
+        const result = await listing(7, 5);
+        expect(result.preprints.map((p) => p.doi)).toEqual(page(5, 7).map((r) => r.doi));
+        expect(result.preprints[0]).toEqual({
+          doi: '10.1101/2026.10.01.700007',
+          server: 'biorxiv',
+          title: 'Row 7',
+          version: '1',
+        });
+        expect(result.pagination).toEqual({ cursor: 7, total: 1460, newPreprints: 1092 });
+        // The API takes no page size: the limit never reaches the URL.
+        expect((mockFetch.mock.calls[0] as string[])[0]).toBe(
+          'https://api.biorxiv.org/details/biorxiv/2026-10-01/2026-10-07/7/json',
+        );
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+      });
+
+      it('serves every row of a page shorter than the limit', async () => {
+        mockFetch.mockResolvedValue(envelope(1450, page(10, 1450)));
+        expect((await listing(1450, 30)).preprints).toHaveLength(10);
+      });
+
+      it('serves the whole page at the limit 30', async () => {
+        mockFetch.mockResolvedValue(envelope(0, page(30)));
+        expect((await listing(0, 30)).preprints).toHaveLength(30);
+      });
+
+      it('slices a funder page the same way, never sending the limit', async () => {
+        mockFetch.mockResolvedValue(envelope(0, page(30)));
+        const result = await listing(0, 5, { funder: '01cwqze88' });
+        expect(result.preprints).toHaveLength(5);
+        expect((mockFetch.mock.calls[0] as string[])[0]).toBe(
+          'https://api.biorxiv.org/funder/biorxiv/2026-10-01/2026-10-07/01cwqze88/0/json',
+        );
+      });
+
+      it('returns an empty page past the last row as it does today', async () => {
+        mockFetch.mockResolvedValue(
+          makeResponse({ messages: [{ status: 'no posts found' }], collection: [] }),
+        );
+        const result = await listing(1460, 5);
+        expect(result.preprints).toEqual([]);
+        expect(result.pagination).toEqual({ cursor: 1460, total: 0 });
+      });
     });
   });
 
@@ -1554,7 +1694,7 @@ describe('BiorxivApiService', () => {
       async (name, call) => {
         const attempt = new AbortController();
         retry.impl = (fn) => fn({ signal: attempt.signal, remainingMs: Number.POSITIVE_INFINITY });
-        mockFetch.mockResolvedValue(makeResponse({ messages: [NO_ARTICLES] }));
+        mockFetch.mockResolvedValue(makeResponse({ messages: [NO_ARTICLES], collection: [] }));
         const ctx = createMockContext();
         await call(service, ctx);
         const [, timeoutMs, , options] = mockFetch.mock.calls[0] as FetchCall;
@@ -1570,7 +1710,7 @@ describe('BiorxivApiService', () => {
       async (_name, call) => {
         const attempt = new AbortController();
         retry.impl = (fn) => fn({ signal: attempt.signal, remainingMs: 7_000 });
-        mockFetch.mockResolvedValue(makeResponse({ messages: [NO_ARTICLES] }));
+        mockFetch.mockResolvedValue(makeResponse({ messages: [NO_ARTICLES], collection: [] }));
         await call(service, createMockContext());
         const [, timeoutMs] = mockFetch.mock.calls[0] as FetchCall;
         expect(timeoutMs).toBe(7_000);
@@ -1819,6 +1959,161 @@ describe('BiorxivApiService', () => {
     });
   });
 
+  // ── Incomplete answers ──────────────────────────────────────────────────────
+
+  /**
+   * Every answer api.biorxiv.org sends carries `collection` as an array, empty
+   * whatever status text sits beside it, so a body without one is an incomplete
+   * answer: a retryable failure inside the ladder, never zero rows.
+   */
+  describe('an answer without a collection array', () => {
+    /** Each reader at its own path: every API call, plus the /funder and /publisher listings. */
+    const READERS = {
+      ...API_CALLS,
+      'getListing (/funder)': (s: BiorxivApiService, ctx: Ctx, deadline = startCallDeadline()) =>
+        s.getListing(
+          'biorxiv',
+          '2026-08-01',
+          '2026-08-31',
+          0,
+          30,
+          { funder: '021nxhr62' },
+          deadline,
+          ctx,
+        ),
+      'getPublishedListing (/publisher)': (
+        s: BiorxivApiService,
+        ctx: Ctx,
+        deadline = startCallDeadline(),
+      ) =>
+        s.getPublishedListing(
+          { publisher: '10.7554' },
+          '2026-10-01',
+          '2026-10-02',
+          0,
+          25,
+          deadline,
+          ctx,
+        ),
+    } as const;
+
+    /** The shape the issue reproduces with: HTTP 200, a status, no collection. */
+    const INCOMPLETE = { messages: [{ status: 'service temporarily unavailable' }] };
+    const INCOMPLETE_MESSAGE =
+      'api.biorxiv.org sent a response without its collection array, so it was read as incomplete rather than empty.';
+
+    it.each([
+      ['an absent collection', INCOMPLETE],
+      ['a null collection', { messages: [{ status: 'ok' }], collection: null }],
+      ['an object collection', { messages: [{ status: 'ok' }], collection: { 0: { doi: 'x' } } }],
+      ['a null body', null],
+      ['an array body', []],
+      ['a string body', 'ok'],
+    ])('reads %s as an incomplete answer, never an empty one', async (_label, body) => {
+      mockFetch.mockResolvedValue(makeResponse(body));
+      const err = await API_CALLS.getDetails(service, createMockContext()).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(McpError);
+      expect((err as McpError).code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+      expect((err as McpError).message).toBe(INCOMPLETE_MESSAGE);
+      expect((err as McpError).data).toEqual({
+        reason: 'upstream_unavailable',
+        retryable: true,
+        url: 'https://api.biorxiv.org/details/biorxiv/10.1101/2024.01.15.575123/0/json',
+        recovery: {
+          hint: 'Retry after a short delay — api.biorxiv.org sent an incomplete response, which shows neither what it holds nor that it holds nothing.',
+        },
+      });
+    });
+
+    describe('through the retry ladder', () => {
+      beforeEach(async () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(new Date('2026-11-29T12:00:00Z'));
+        const { withRetry } = await vi.importActual<typeof import('@cyanheads/mcp-ts-core/utils')>(
+          '@cyanheads/mcp-ts-core/utils',
+        );
+        retry.impl = withRetry as RetryFn;
+      });
+
+      afterEach(() => {
+        vi.useRealTimers();
+      });
+
+      /** One row every reader parses into a non-empty result, as in the healthy-origin case. */
+      const ok = () =>
+        makeResponse({
+          messages: [{ status: 'ok' }],
+          collection: [
+            {
+              doi: '10.1101/2024.01.15.575123',
+              title: 'Answered',
+              preprint_doi: '10.64898/2026.01.07.26343585',
+              preprint_title: 'Answered',
+            },
+          ],
+        });
+
+      it.each(Object.entries(READERS))(
+        '%s serves the answer that follows an incomplete one',
+        async (_name, call) => {
+          mockFetch.mockReset().mockResolvedValue(ok());
+          const direct = await call(service, createMockContext());
+          expect(JSON.stringify(direct)).toContain('Answered');
+
+          mockFetch
+            .mockReset()
+            .mockResolvedValueOnce(makeResponse(INCOMPLETE))
+            .mockResolvedValue(ok());
+          const { value, err, elapsedMs } = await settle(call(service, createMockContext()));
+          expect(err).toBeUndefined();
+          expect(value).toEqual(direct);
+          expect(mockFetch).toHaveBeenCalledTimes(2);
+          // One 500 ms backoff, ±25 % jitter.
+          expect(elapsedMs).toBeGreaterThanOrEqual(375);
+          expect(elapsedMs).toBeLessThanOrEqual(625);
+        },
+      );
+
+      it.each(Object.entries(READERS))(
+        '%s fails retryable inside the call budget when every attempt is incomplete',
+        async (_name, call) => {
+          mockFetch.mockResolvedValue(makeResponse(INCOMPLETE));
+          const { err, elapsedMs } = await settle(call(service, createMockContext()));
+          expect(err).toBeInstanceOf(McpError);
+          expect(err.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+          expect(err.message).toBe(`${INCOMPLETE_MESSAGE} (failed after 4 attempts)`);
+          expect(err.data).toMatchObject({
+            reason: 'upstream_unavailable',
+            retryable: true,
+            retryAttempts: 4,
+            recovery: { hint: expect.stringContaining('incomplete response') },
+          });
+          expect(mockFetch).toHaveBeenCalledTimes(4);
+          // Three backoffs from 500 ms, ±25 % jitter: 2,625–4,375 ms, far inside the 50 s budget.
+          expect(elapsedMs).toBeGreaterThanOrEqual(2_625);
+          expect(elapsedMs).toBeLessThanOrEqual(4_375);
+        },
+      );
+
+      it.each(Object.entries(READERS))(
+        '%s stays cancelled when the caller aborts while it backs off from an incomplete answer',
+        async (_name, call) => {
+          const caller = new AbortController();
+          // Inside the first backoff, which waits 375–625 ms.
+          setTimeout(() => caller.abort(), 200);
+          mockFetch.mockResolvedValue(makeResponse(INCOMPLETE));
+          const { value, err, elapsedMs } = await settle(
+            call(service, createMockContext({ signal: caller.signal })),
+          );
+          expect(value).toBeUndefined();
+          expect(err).toBe(caller.signal.reason);
+          expect(elapsedMs).toBe(200);
+          expect(mockFetch).toHaveBeenCalledTimes(1);
+        },
+      );
+    });
+  });
+
   // ── getCategories / isValidCategory ────────────────────────────────────────
 
   describe('getCategories / isValidCategory', () => {
@@ -1909,6 +2204,7 @@ describe('BiorxivApiService', () => {
         '2026-01-01',
         '2026-09-01',
         0,
+        30,
         { category },
         startCallDeadline(),
         createMockContext(),
@@ -1965,8 +2261,10 @@ describe('BiorxivApiService', () => {
     });
 
     it('does not flag an empty page, whose message carries no category echo', async () => {
-      // Live shape for a filtered interval with no posts: status only, no category.
-      mockFetch.mockResolvedValue(makeResponse({ messages: [{ status: 'no posts found' }] }));
+      // Live shape for a filtered interval with no posts: no category echo, an empty collection.
+      mockFetch.mockResolvedValue(
+        makeResponse({ messages: [{ status: 'no posts found' }], collection: [] }),
+      );
       const result = await listing('Paleontology');
       expect(result.categoryIgnored).toBeUndefined();
       expect(result.preprints).toEqual([]);
@@ -1976,12 +2274,13 @@ describe('BiorxivApiService', () => {
   // ── getListing funder filter ────────────────────────────────────────────────
 
   describe('getListing funder filter', () => {
-    const listing = (filters: { category?: string; funder?: string }) =>
+    const listing = (filters: { category?: string; funder?: string }, cursor = 0) =>
       service.getListing(
         'biorxiv',
         '2026-08-01',
         '2026-08-31',
-        0,
+        cursor,
+        30,
         filters,
         startCallDeadline(),
         createMockContext(),
@@ -1991,30 +2290,85 @@ describe('BiorxivApiService', () => {
     /** Live NSF envelope for 2026-08: the funder echo names the real funder. */
     const NSF_ECHO = 'National Science Foundation : https://ror.org/021nxhr62';
 
-    it('sends the funder query parameter', async () => {
+    it('reads the funder listing endpoint, with the ROR ID and the cursor as path segments', async () => {
+      // Live /funder envelope for NSF, 2026-08-01..31, at cursor 60.
       mockFetch.mockResolvedValue(
         makeResponse({
-          messages: [{ status: 'ok', category: 'all', funder: NSF_ECHO, total: '12' }],
+          messages: [
+            {
+              status: 'ok',
+              category: 'all',
+              interval: '2026-08-01:2026-08-31',
+              funder: NSF_ECHO,
+              cursor: '60',
+              count: 30,
+              count_new_papers: '194',
+              total: '282',
+            },
+          ],
           collection: [{ doi: '10.1101/2026.08.01.000001' }],
         }),
       );
-      const result = await listing({ funder: '021nxhr62' });
-      expect(calledUrl()).toMatch(/\/0\/json\?funder=021nxhr62$/);
-      expect(result.pagination.total).toBe(12);
+      const result = await listing({ funder: '021nxhr62' }, 60);
+      expect(calledUrl()).toBe(
+        'https://api.biorxiv.org/funder/biorxiv/2026-08-01/2026-08-31/021nxhr62/60/json',
+      );
+      expect(result.pagination).toEqual({ cursor: 60, total: 282, newPreprints: 194 });
       // A funder-only page echoes category "all"; no category was sent, so no flag.
       expect(result.categoryIgnored).toBeUndefined();
       expect(result.funderNotFound).toBeUndefined();
     });
 
-    it('sends category and funder together', async () => {
+    it('sends the category as the funder listing’s only query parameter', async () => {
       mockFetch.mockResolvedValue(
         makeResponse({
-          messages: [{ status: 'ok', category: 'neuroscience', funder: NSF_ECHO, total: '4' }],
+          messages: [
+            {
+              status: 'ok',
+              category: 'neuroscience',
+              funder: NSF_ECHO,
+              cursor: 0,
+              count: 30,
+              count_new_papers: '20',
+              total: '32',
+            },
+          ],
           collection: [],
         }),
       );
-      await listing({ category: 'Neuroscience', funder: '021nxhr62' });
-      expect(calledUrl()).toMatch(/\?category=neuroscience&funder=021nxhr62$/);
+      const result = await listing({ category: 'Neuroscience', funder: '021nxhr62' });
+      expect(calledUrl()).toBe(
+        'https://api.biorxiv.org/funder/biorxiv/2026-08-01/2026-08-31/021nxhr62/0/json?category=neuroscience',
+      );
+      expect(result.pagination).toEqual({ cursor: 0, total: 32, newPreprints: 20 });
+      expect(result.categoryIgnored).toBeUndefined();
+    });
+
+    it('keeps the awards a funder row carries', async () => {
+      // Live /funder row shape: every row carries its funder array.
+      mockFetch.mockResolvedValue(
+        makeResponse({
+          messages: [{ status: 'ok', category: 'all', funder: NSF_ECHO, total: '282' }],
+          collection: [
+            {
+              doi: '10.64898/2026.07.31.741820',
+              version: '1',
+              funder: [
+                {
+                  name: 'U.S. National Science Foundation',
+                  id: 'https://ror.org/021nxhr62',
+                  'id-type': 'ROR',
+                  award: 'BCS-1750377',
+                },
+                { name: 'NIH Common Fund', id: '', 'id-type': '', award: 'NA' },
+              ],
+            },
+          ],
+        }),
+      );
+      const [row] = (await listing({ funder: '021nxhr62' })).preprints;
+      expect(row?.awards).toEqual(['BCS-1750377']);
+      expect(row).not.toHaveProperty('funder');
     });
 
     it('still flags a category the API ignored under a funder filter', async () => {
@@ -2032,27 +2386,37 @@ describe('BiorxivApiService', () => {
     });
 
     it('flags "funder value not found" as funderNotFound, not as an empty page', async () => {
+      // Live /funder answer for a checksum-valid ROR ID it holds no record for.
       mockFetch.mockResolvedValue(
-        makeResponse({ messages: [{ status: 'funder value not found' }] }),
+        makeResponse({ messages: [{ status: 'funder value not found' }], collection: [] }),
       );
-      const result = await listing({ funder: '016jc2h42' });
+      const result = await listing({ funder: '0aaaaaa42' });
       expect(result.funderNotFound).toBe(true);
       expect(result.preprints).toEqual([]);
     });
 
-    it('does not flag a funder page that is merely empty', async () => {
-      // Live shape past the funder's last page, or for a funder with no posts.
-      mockFetch.mockResolvedValue(makeResponse({ messages: [{ status: 'no posts found' }] }));
-      const result = await listing({ funder: '021nxhr62' });
+    it.each([
+      ['a known funder with no rows in the interval', '016jc2h42', 0],
+      ['a cursor past the funder’s last row', '021nxhr62', 300],
+    ])('does not flag %s, which answers "no posts found"', async (_label, funder, cursor) => {
+      // Live /funder shape for both, with no total and no count.
+      mockFetch.mockResolvedValue(
+        makeResponse({ messages: [{ status: 'no posts found' }], collection: [] }),
+      );
+      const result = await listing({ funder }, cursor);
       expect(result.funderNotFound).toBeUndefined();
+      expect(result.preprints).toEqual([]);
+      expect(result.pagination).toEqual({ cursor, total: 0 });
     });
 
-    it('does not flag the not-found status when no funder was sent', async () => {
+    it('does not flag the not-found status when no funder was sent, and reads /details', async () => {
       mockFetch.mockResolvedValue(
-        makeResponse({ messages: [{ status: 'funder value not found' }] }),
+        makeResponse({ messages: [{ status: 'funder value not found' }], collection: [] }),
       );
       expect((await listing({})).funderNotFound).toBeUndefined();
-      expect(calledUrl()).not.toContain('?');
+      expect(calledUrl()).toBe(
+        'https://api.biorxiv.org/details/biorxiv/2026-08-01/2026-08-31/0/json',
+      );
     });
   });
 

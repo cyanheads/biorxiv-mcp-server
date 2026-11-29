@@ -6,22 +6,28 @@
  * does not filter on with its unfiltered listing (echoing category "all"), so
  * such a leg is dropped with a notice, and a call left with no filtered page
  * raises invalid_category. A funder filter (a ROR ID, normalized and
- * checksum-validated before any call) is sent alongside category; only bioRxiv
- * records carry funder data, so it narrows server="both" to bioRxiv with a
- * notice and is rejected with server="medrxiv". An ID the API holds no funder
- * record for raises invalid_funder rather than reading as an empty page.
- * Returns 30 results per page (API-fixed); use cursor to paginate. Abstracts
- * are about three quarters of a page and a listing is read for its titles and
- * metadata, so they are omitted unless include_abstract is true; nothing else
- * in a record changes.
+ * checksum-validated before any call) reads the API's funder listing, with the
+ * ID as a path segment, and combines with category; only bioRxiv records carry
+ * funder data, so it narrows server="both" to bioRxiv with a notice and is
+ * rejected with server="medrxiv". An ID the API holds no funder record for
+ * raises invalid_funder rather than reading as an empty page.
+ * The API serves 30 rows a page from any row offset and takes no size
+ * parameter, so each server returns the first `limit` rows (default 30) of its
+ * page from `cursor`, sliced in the service before rows are normalized, and
+ * nextCursor advances by the rows served; a limit above 30 serves the whole
+ * page and says so, and while a server has rows past the page the enrichment
+ * discloses it as truncated. Abstracts are about three quarters of a page and
+ * a listing is read for its titles and metadata, so they are omitted unless
+ * include_abstract is true; nothing else in a record changes.
  * When server="both", per-server pagination state is surfaced independently,
  * including per-server cursor exhaustion: the two servers hold different result
  * counts, so one cursor can be valid for one and past the end for the other.
  * The API reports total 0 for an out-of-range cursor, so an exhausted entry is
  * flagged rather than left to read as "this server has nothing in the interval".
  * A server that never answered is a separate condition: it has no pagination
- * state at all, so it is named in failed[] and in the notice rather than
- * dropped, which would leave a partial result reading as a complete one.
+ * state at all, so it is named in failed[] — with a reason, a retryable flag,
+ * and any rate-limit wait — and in the notice rather than dropped, which would
+ * leave a partial result reading as a complete one.
  * When NO server answered there is nothing to qualify — an empty page is a
  * claim about what the servers reported, and none of them reported — so the
  * call raises a retryable error instead of returning an empty success, which a
@@ -32,6 +38,8 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { clampLimit, limitSchema } from '@/mcp-server/tools/utils/limit-clamp.js';
+import { type ServerFailure, serverFailure } from '@/mcp-server/tools/utils/server-failure.js';
 import { getBiorxivApiService } from '@/services/biorxiv/biorxiv-service.js';
 import type {
   BiorxivServer,
@@ -51,6 +59,9 @@ import {
 
 const SERVERS = ['biorxiv', 'medrxiv'] as const;
 const SERVER_LABEL = { biorxiv: 'bioRxiv', medrxiv: 'medRxiv' } as const;
+
+/** Rows api.biorxiv.org serves per listing page, /details and /funder alike: the most `limit` can hold. */
+const UPSTREAM_PAGE_ROWS = 30;
 
 function errorMessage(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason);
@@ -89,7 +100,7 @@ function formatPreprint(p: PreprintRevision): string {
 export const biorxivListRecentTool = tool('biorxiv_list_recent', {
   title: 'List Recent Preprints',
   description:
-    'List preprints posted or revised within a date interval, optionally scoped to one server or a subject category. Returns 30 preprints per page (fixed by the API); pass `cursor` as an integer offset (0, 30, 60, …) to step through additional pages. Abstracts are omitted by default to keep the page small — pass include_abstract: true for the whole page (each row carries the latest-revision abstract of its preprint, whichever revision the row is), or call biorxiv_get_preprint (up to 10 DOIs per call) for a few. When server="both" (default), per-server pagination state is returned separately — use each server\'s `cursor` field for independent advancement. One server failing under server="both" does not abort the call: the other server\'s page is still returned and the failed one is named in `failed[]`, marking the result set as partial rather than complete. Every attempted server failing is a different case and does abort the call, with a retryable upstream_unavailable (or rate_limited) error — an empty page would otherwise be indistinguishable from an interval that genuinely holds nothing. Call biorxiv_list_categories for valid category strings; a server that answers a category filter with its unfiltered listing is left out with a notice, and invalid_category is raised when no server applied it. `funder` limits the listing to bioRxiv preprints funded by that organization, given its ROR ID; an ID api.biorxiv.org has no funder record for raises invalid_funder rather than returning an empty page.',
+    'List preprints posted or revised within a date interval, optionally scoped to one server or a subject category. Returns `limit` preprints per server (default 30, up to 30 — the page api.biorxiv.org serves); continue at the `nextCursor` a page returns rather than stepping `cursor` by a fixed amount. Abstracts are omitted by default to keep the page small — pass include_abstract: true for the whole page (each row carries the latest-revision abstract of its preprint, whichever revision the row is), or call biorxiv_get_preprint (up to 10 DOIs per call) for a few. When server="both" (default), per-server pagination state is returned separately, since one cursor can be past the end of one server and inside the other — to continue a single server, pass its `nextCursor` with `server` set to that server. One server failing under server="both" does not abort the call: the other server\'s page is still returned and the failed one is named in `failed[]`, marking the result set as partial rather than complete; each entry carries a reason (upstream_unavailable or rate_limited), a retryable flag, and, for a rate limit, the wait in seconds the origin asked for. Every attempted server failing is a different case and does abort the call, with a retryable upstream_unavailable (or rate_limited) error — an empty page would otherwise be indistinguishable from an interval that genuinely holds nothing. Call biorxiv_list_categories for valid category strings; a server that answers a category filter with its unfiltered listing is left out with a notice, and invalid_category is raised when no server applied it. `funder` limits the listing to bioRxiv preprints funded by that organization, given its ROR ID; an ID api.biorxiv.org has no funder record for raises invalid_funder rather than returning an empty page.',
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   // biorxiv_search_preprints spells its date bounds date_from / date_to.
@@ -125,7 +136,19 @@ export const biorxivListRecentTool = tool('biorxiv_list_recent', {
       .int()
       .min(0)
       .default(0)
-      .describe('Integer page offset (0, 30, 60, …). Defaults to 0 (first page).'),
+      .describe(
+        "Row offset each queried server's page starts at. Defaults to 0, the first row. Pass a server's nextCursor to continue.",
+      ),
+    limit: limitSchema({
+      cap: UPSTREAM_PAGE_ROWS,
+      defaultLimit: UPSTREAM_PAGE_ROWS,
+      capRules: {
+        clamping: `One call returns at most ${UPSTREAM_PAGE_ROWS} per server, the page api.biorxiv.org serves; a larger value is served as ${UPSTREAM_PAGE_ROWS}, and the notice says so.`,
+        strict: `At most ${UPSTREAM_PAGE_ROWS} per server, the page api.biorxiv.org serves.`,
+      },
+      describe: (capRule) =>
+        `Rows to return per queried server, starting at cursor. Defaults to ${UPSTREAM_PAGE_ROWS}, a whole page. ${capRule}`,
+    }),
     include_abstract: z
       .boolean()
       .default(false)
@@ -163,7 +186,7 @@ export const biorxivListRecentTool = tool('biorxiv_list_recent', {
               .array(z.string().describe('One award value as upstream records it.'))
               .optional()
               .describe(
-                'Grant award numbers from the funding statement, verbatim and deduplicated — one value can hold several grants run together without a separator. Absent when none. Funder names are not included: api.biorxiv.org attributes them to unrelated organizations.',
+                'Grant award numbers from the funding statement, verbatim and deduplicated — one value can hold several grants run together without a separator. Absent when none. Funder names are not included.',
               ),
             publishedJournalDoi: z
               .string()
@@ -195,7 +218,12 @@ export const biorxivListRecentTool = tool('biorxiv_list_recent', {
               .describe(
                 'Preprints whose first version posted on bioRxiv in the interval, for these filters — the rows with version "1" across every page of the listing, as bioRxiv counts them. Absent when bioRxiv reports no count, as on an exhausted entry; never a 0 standing in for an unknown count.',
               ),
-            nextCursor: z.number().optional().describe('Cursor value for the next page, if any.'),
+            nextCursor: z
+              .number()
+              .optional()
+              .describe(
+                "Cursor for the next page, when rows remain on bioRxiv past this one: this page's cursor plus the rows it served. Pass it as cursor to continue, at any limit.",
+              ),
             exhausted: z
               .boolean()
               .optional()
@@ -220,7 +248,12 @@ export const biorxivListRecentTool = tool('biorxiv_list_recent', {
               .describe(
                 'Preprints whose first version posted on medRxiv in the interval, for these filters — the rows with version "1" across every page of the listing, as medRxiv counts them. Absent when medRxiv reports no count, as on an exhausted entry; never a 0 standing in for an unknown count.',
               ),
-            nextCursor: z.number().optional().describe('Cursor value for the next page, if any.'),
+            nextCursor: z
+              .number()
+              .optional()
+              .describe(
+                "Cursor for the next page, when rows remain on medRxiv past this one: this page's cursor plus the rows it served. Pass it as cursor to continue, at any limit.",
+              ),
             exhausted: z
               .boolean()
               .optional()
@@ -240,11 +273,27 @@ export const biorxivListRecentTool = tool('biorxiv_list_recent', {
           .object({
             server: z.enum(['biorxiv', 'medrxiv']).describe('Server whose listing request failed.'),
             error: z.string().describe('What went wrong on that server.'),
+            reason: z
+              .enum(['upstream_unavailable', 'rate_limited'])
+              .describe(
+                'Why this server failed: upstream_unavailable (the server never answered, so its records could not be listed), or rate_limited (api.biorxiv.org returned HTTP 429 — the same as upstream_unavailable except that the origin named a wait).',
+              ),
+            retryable: z
+              .boolean()
+              .describe(
+                'True when retrying may include this server — set for upstream_unavailable and rate_limited alike.',
+              ),
+            retryAfter: z
+              .number()
+              .optional()
+              .describe(
+                'Seconds api.biorxiv.org asked the caller to wait before the next request. Present only on a rate_limited entry whose response carried a usable Retry-After header.',
+              ),
           })
           .describe('A server that did not answer.'),
       )
       .describe(
-        'Servers that did not answer, so their records are missing from "preprints" and they have no "pagination" entry. Non-empty means this result set is partial — retry to include them. Only populated when server="both", and never holding every attempted server: when none answered, the call fails with upstream_unavailable or rate_limited instead of returning a page. A single-server failure likewise surfaces as a tool error. Distinct from an exhausted pagination entry, where the server answered.',
+        'Servers that did not answer, so their records are missing from "preprints" and they have no "pagination" entry. Non-empty means this result set is partial — retry to include them, after any retryAfter wait. Only populated when server="both", and never holding every attempted server: when none answered, the call fails with upstream_unavailable or rate_limited instead of returning a page. A single-server failure likewise surfaces as a tool error. Distinct from an exhausted pagination entry, where the server answered.',
       ),
   }),
 
@@ -256,7 +305,23 @@ export const biorxivListRecentTool = tool('biorxiv_list_recent', {
       .string()
       .optional()
       .describe(
-        'Guidance on how to read this result set: which servers did not answer, which ignored the category filter (their unfiltered records are left out), that a funder filter limited server="both" to bioRxiv, which cursors are past the end, and — when nothing came back — the applied filters and how to broaden them. All applicable qualifications are composed into one string.',
+        'Guidance on how to read this result set: which servers did not answer, which ignored the category filter (their unfiltered records are left out), that a funder filter limited server="both" to bioRxiv, which cursors are past the end, a limit above the 30-row page, which servers have rows past this page, and — when nothing came back — the applied filters and how to broaden them. All applicable qualifications are composed into one string.',
+      ),
+    truncated: z
+      .boolean()
+      .optional()
+      .describe(
+        "True when at least one server has rows past this page — continue at that server's nextCursor. Absent when every server queried is on its last page.",
+      ),
+    shown: z
+      .number()
+      .optional()
+      .describe('Preprints on this page, across every server queried. Set with truncated.'),
+    cap: z
+      .number()
+      .optional()
+      .describe(
+        'Most preprints this page can hold: rows per server (limit, or 30 when limit asked for more) times the servers queried. Set with truncated.',
       ),
     categoryNote: z
       .string()
@@ -310,6 +375,7 @@ export const biorxivListRecentTool = tool('biorxiv_list_recent', {
       end_date: input.end_date,
       server: input.server,
       cursor: input.cursor,
+      limit: input.limit,
       category: input.category,
       funder: input.funder,
     });
@@ -364,6 +430,11 @@ export const biorxivListRecentTool = tool('biorxiv_list_recent', {
       );
     }
     const filters = { category, funder };
+    const { applied: limit, clamped } = clampLimit(
+      input.limit,
+      { cap: UPSTREAM_PAGE_ROWS, tool: 'biorxiv_list_recent' },
+      ctx,
+    );
     const deadline = startCallDeadline();
 
     type PaginationEntry = ServerPaginationState & {
@@ -376,7 +447,7 @@ export const biorxivListRecentTool = tool('biorxiv_list_recent', {
       medrxiv?: PaginationEntry;
     } = {};
 
-    const failed: { server: BiorxivServer; error: string }[] = [];
+    const failed: ServerFailure[] = [];
     // Raw rejection values alongside failed[], so the all-failed branch can tell
     // a rate limit from a generic outage and preserve the original as `cause`.
     const rejections: unknown[] = [];
@@ -417,10 +488,10 @@ export const biorxivListRecentTool = tool('biorxiv_list_recent', {
     }
 
     function toPaginationEntry(r: ListingResult): PaginationEntry {
-      const nextCursor =
-        r.pagination.cursor + r.preprints.length < r.pagination.total
-          ? r.pagination.cursor + 30
-          : undefined;
+      // The service drops no row after its slice, so the rows returned are the
+      // rows served; a page that served none has nowhere to continue from.
+      const next = r.pagination.cursor + r.preprints.length;
+      const nextCursor = r.preprints.length > 0 && next < r.pagination.total ? next : undefined;
       // Zero records at a non-zero cursor means the cursor overshot this server's
       // last page; the API's total 0 for that request is an artifact, not a count.
       const exhausted = r.preprints.length === 0 && r.pagination.cursor > 0;
@@ -472,6 +543,7 @@ export const biorxivListRecentTool = tool('biorxiv_list_recent', {
     // One leg: an explicit server, or a "both" request collapsed onto bioRxiv by a
     // funder filter or onto the server owning a server-exclusive category.
     const singleServer = exclusiveServer ?? (target === 'both' ? undefined : target);
+    const legs: readonly BiorxivServer[] = singleServer ? [singleServer] : SERVERS;
 
     if (singleServer) {
       const r = await service
@@ -480,6 +552,7 @@ export const biorxivListRecentTool = tool('biorxiv_list_recent', {
           input.start_date,
           input.end_date,
           input.cursor,
+          limit,
           filters,
           deadline,
           ctx,
@@ -520,6 +593,7 @@ export const biorxivListRecentTool = tool('biorxiv_list_recent', {
             input.start_date,
             input.end_date,
             input.cursor,
+            limit,
             filters,
             deadline,
             ctx,
@@ -538,7 +612,7 @@ export const biorxivListRecentTool = tool('biorxiv_list_recent', {
           ctx.log.warning(`${SERVER_LABEL[server]} listing failed`, {
             error: String(result.reason),
           });
-          failed.push({ server, error: errorMessage(result.reason) });
+          failed.push(serverFailure(server, result.reason));
           rejections.push(result.reason);
         } else if (result.value.categoryIgnored) {
           ctx.log.warning(`${SERVER_LABEL[server]} ignored the category filter`, { category });
@@ -604,6 +678,12 @@ export const biorxivListRecentTool = tool('biorxiv_list_recent', {
       }
     }
 
+    if (clamped) {
+      notices.push(
+        `A limit of ${input.limit} is above the ${UPSTREAM_PAGE_ROWS}-row page api.biorxiv.org serves, so this page holds up to ${UPSTREAM_PAGE_ROWS} rows per server.`,
+      );
+    }
+
     // "Nothing here" is a claim about what the servers reported, and by this point
     // one has: every branch above either records a pagination entry or throws.
     if (allPreprints.length === 0) {
@@ -628,7 +708,30 @@ export const biorxivListRecentTool = tool('biorxiv_list_recent', {
       }
     }
 
-    if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
+    const continuing = SERVERS.filter((s) => pagination[s]?.nextCursor !== undefined);
+    if (continuing.length > 0) {
+      const where = continuing
+        .map((s) => `${SERVER_LABEL[s]} (next cursor ${pagination[s]?.nextCursor})`)
+        .join(' and ');
+      // Kept at "both", a server already on its last page is re-requested on every
+      // later page, and a failed one would start at the other's cursor, past rows
+      // it never served — so one continuing server is always named. Retrying at
+      // this page's cursor is what includes a failed server.
+      const [only] = continuing;
+      const how =
+        legs.length > 1 && continuing.length === 1
+          ? `pass that nextCursor as cursor with server set to "${only}" to continue it`
+          : "pass a server's nextCursor as cursor to continue it";
+      notices.push(`More rows remain past this page on ${where} — ${how}.`);
+      // truncated() writes the notice too, so it carries the composed string.
+      ctx.enrich.truncated({
+        shown: allPreprints.length,
+        cap: limit * legs.length,
+        guidance: notices.join(' '),
+      });
+    } else if (notices.length > 0) {
+      ctx.enrich.notice(notices.join(' '));
+    }
 
     const preprints = input.include_abstract
       ? allPreprints
@@ -659,7 +762,7 @@ export const biorxivListRecentTool = tool('biorxiv_list_recent', {
     // partial result look complete.
     for (const f of result.failed) {
       lines.push(
-        `**${SERVER_LABEL[f.server]}:** server did not answer — no records from it are included (${f.error})`,
+        `**${SERVER_LABEL[f.server]}:** server did not answer — no records from it are included (${f.error}; ${f.reason}, retryable: ${f.retryable}${f.retryAfter === undefined ? '' : `, retry after: ${f.retryAfter}s`})`,
       );
     }
 

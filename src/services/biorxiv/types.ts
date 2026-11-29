@@ -15,9 +15,9 @@ export type ServerParam = BiorxivServer | 'both';
 // ─── Raw API shapes ─────────────────────────────────────────────────────────
 
 /**
- * A funder entry in the bioRxiv API funder array. `name` and `id` are
- * misattributed upstream — they name an unrelated organization — so only
- * `award` is read.
+ * A funder entry in the bioRxiv API funder array. Only `award` is read:
+ * records expose no funder name or ID (on `/details`, `name` and `id` named
+ * an unrelated organization).
  */
 export interface RawFunderEntry {
   award?: string;
@@ -51,8 +51,16 @@ export interface RawPreprintRevision {
   version?: string;
 }
 
-/** Envelope returned by /details/{server}/{doi} */
+/**
+ * Envelope returned by /details/{server}/{doi}, by the /details interval
+ * listing, and by the /funder interval listing, whose rows carry `funder`
+ */
 export interface RawDetailsResponse {
+  /**
+   * Present on every answer the API sends, empty when it holds no rows.
+   * Optional only because a body can arrive without it, which the service
+   * rejects as an incomplete response.
+   */
   collection?: RawPreprintRevision[];
   messages?: Array<{
     status?: string;
@@ -62,7 +70,10 @@ export interface RawDetailsResponse {
     cursor?: number | string;
     message?: string;
     category?: string;
-    /** Listing only: the applied funder filter (`"<name> : https://ror.org/<id>"`), or `"all"` */
+    /**
+     * Listing only: the applied funder (`"<name> : https://ror.org/<id>"`) on a
+     * /funder page, `"all"` on a /details one
+     */
     funder?: string;
     count_new_papers?: number | string;
   }>;
@@ -89,11 +100,13 @@ export interface RawPublishedRecord {
 }
 
 /**
- * Envelope returned by /pubs. An interval page reports `total` as a string
- * ("449") and echoes `cursor` as a number at 0 and a string after it; a page
- * with no rows ("no articles found …") carries `status` alone.
+ * Envelope returned by /pubs and /publisher. An interval page reports `total`
+ * as a string ("449") and echoes `cursor` as a number at 0 and a string after
+ * it; a page with no rows ("no articles found …") carries its status beside an
+ * empty `collection`, and no total.
  */
 export interface RawPublishedResponse {
+  /** As on {@link RawDetailsResponse}: always sent, so its absence is an incomplete response. */
   collection?: RawPublishedRecord[];
   messages?: Array<{
     status?: string;
@@ -147,11 +160,14 @@ export interface ServerPaginationState {
   total: number;
 }
 
-/** Server-side filters for the listing endpoint; both are sent when both are set */
+/** Server-side filters for the posting-date listing; both apply when both are set */
 export interface ListingFilters {
-  /** Subject category, in any spelling `isValidCategory` accepts */
+  /** Subject category, in any spelling `isValidCategory` accepts; sent as `?category=` */
   category?: string | undefined;
-  /** Bare 9-character ROR ID, already normalized — bioRxiv only */
+  /**
+   * Bare 9-character ROR ID, already normalized — bioRxiv only. Selects the
+   * /funder listing, with the ID as a path segment, in place of /details.
+   */
   funder?: string | undefined;
 }
 
@@ -164,8 +180,8 @@ export interface ListingResult {
   categoryIgnored?: true;
   /**
    * True when a funder was sent and the API answered `status: "funder value not
-   * found"` with no collection — it holds no funder record for that ROR ID, so
-   * the empty `preprints` is not a result. Absent otherwise.
+   * found"` with an empty collection — it holds no funder record for that ROR
+   * ID, so the empty `preprints` is not a result. Absent otherwise.
    */
   funderNotFound?: true;
   pagination: ServerPaginationState;
@@ -204,8 +220,8 @@ export interface PublishedListingResult {
   publications: PublishedVersion[];
   /**
    * True when a publisher prefix was sent and the API answered `status:
-   * "publisher string not recognized"` with no rows — it could not read the
-   * prefix, so the empty `publications` is not a result. Absent otherwise.
+   * "publisher string not recognized"` with an empty collection — it could not
+   * read the prefix, so the empty `publications` is not a result. Absent otherwise.
    */
   publisherNotRecognized?: true;
   /**
