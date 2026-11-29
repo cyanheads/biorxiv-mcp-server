@@ -39,26 +39,18 @@ interface LimitSchemaOptions {
   defaultLimit: number;
   /** The field description, built around `capRule`: the sentence about the cap that holds in the active mode. */
   describe: (capRule: string) => string;
-  /** The smallest value accepted; 1 by default. */
-  min?: number;
 }
 
 /**
- * The Zod field for a capped count: an integer of at least `min` with
- * `defaultLimit`. Zod emits `maximum: Number.MAX_SAFE_INTEGER` for any
+ * The Zod field for a capped count: a positive integer with `defaultLimit`.
+ * Zod emits `maximum: Number.MAX_SAFE_INTEGER` for any
  * `.int()`; the `.meta()` getter replaces it with nothing while clamping and
  * with `cap` when not, and the description getter follows the same mode. Both
  * getters are read on each JSON Schema emission, which the SDK repeats on every
  * `tools/list`, so the field takes no outer `.describe()` (one would replace
  * the getter's).
  */
-export function limitSchema({
-  cap,
-  capRules,
-  defaultLimit,
-  describe,
-  min = 1,
-}: LimitSchemaOptions) {
+export function limitSchema({ cap, capRules, defaultLimit, describe }: LimitSchemaOptions) {
   const rules = capRules ?? {
     clamping: `One call returns at most ${cap}; a larger value is served as ${cap}, and the notice says so.`,
     strict: `At most ${cap} per call.`,
@@ -66,7 +58,7 @@ export function limitSchema({
   return z
     .number()
     .int()
-    .min(min)
+    .min(1)
     .check((payload) => {
       if (payload.value > cap && !clamping()) {
         payload.issues.push({
@@ -91,17 +83,16 @@ export function limitSchema({
 
 /**
  * The value to serve for `requested`: `cap` when it is larger, with one
- * `Clamped limit` info line naming `input` (`limit` by default) and one
- * `biorxiv.limit.clamps` increment attributed to `tool`; otherwise
- * `requested`, silently.
+ * `Clamped limit` info line and one `biorxiv.limit.clamps` increment
+ * attributed to `tool`; otherwise `requested`, silently.
  */
 export function clampLimit(
   requested: number,
-  { cap, tool, input = 'limit' }: { cap: number; input?: string; tool: string },
+  { cap, tool }: { cap: number; tool: string },
   ctx: Pick<Context, 'log'>,
 ): { applied: number; clamped: boolean } {
   if (requested <= cap) return { applied: requested, clamped: false };
-  ctx.log.info('Clamped limit', { tool, input, requested, applied: cap });
+  ctx.log.info('Clamped limit', { tool, requested, applied: cap });
   clamps.add(1, { [ATTR_MCP_TOOL_NAME]: tool });
   return { applied: cap, clamped: true };
 }

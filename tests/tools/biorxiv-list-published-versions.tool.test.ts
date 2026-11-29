@@ -681,7 +681,7 @@ describe('biorxivListPublishedVersionsTool', () => {
           .map((c) => c.data);
       };
       expect(await clampLines(1000)).toEqual([
-        { tool: 'biorxiv_list_published_versions', input: 'limit', requested: 1000, applied: 100 },
+        { tool: 'biorxiv_list_published_versions', requested: 1000, applied: 100 },
       ]);
       expect(await clampLines(100)).toEqual([]);
     });

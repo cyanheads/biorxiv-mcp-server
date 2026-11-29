@@ -710,7 +710,7 @@ describe('biorxivSearchPreprintsTool', () => {
           .map((c) => c.data);
       };
       expect(await clampLines(1000)).toEqual([
-        { tool: 'biorxiv_search_preprints', input: 'limit', requested: 1000, applied: 400 },
+        { tool: 'biorxiv_search_preprints', requested: 1000, applied: 400 },
       ]);
       expect(await clampLines(400)).toEqual([]);
     });

@@ -1342,7 +1342,7 @@ describe('biorxivListRecentTool', () => {
           .map((c) => c.data);
       };
       expect(await clampLines(31)).toEqual([
-        { tool: 'biorxiv_list_recent', input: 'limit', requested: 31, applied: 30 },
+        { tool: 'biorxiv_list_recent', requested: 31, applied: 30 },
       ]);
       expect(await clampLines(30)).toEqual([]);
     });

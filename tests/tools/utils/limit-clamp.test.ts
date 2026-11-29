@@ -45,17 +45,16 @@ const field = limitSchema({
   describe: (capRule) => `Results to return. Default 10. ${capRule}`,
 });
 
-/** A count with cap sentences of its own and a minimum of 0. */
+/** A count with cap sentences of its own. */
 const custom = limitSchema({
   cap: 30,
-  defaultLimit: 0,
-  min: 0,
+  defaultLimit: 30,
   capRules: {
     clamping:
       'One call returns at most 30 per server; a larger value is served as 30, with a notice.',
     strict: 'At most 30 per server.',
   },
-  describe: (capRule) => `Rows per server. Default 0. ${capRule}`,
+  describe: (capRule) => `Rows per server. Default 30. ${capRule}`,
 });
 
 /** The property `of` (by default the 400-cap field) as `tools/list` advertises it. */
@@ -132,35 +131,28 @@ describe('limitSchema with BIORXIV_CLAMP_LIMITS=false', () => {
   });
 });
 
-describe('limitSchema with a minimum of 0 and cap sentences of its own', () => {
-  it('parses 0 and applies the default 0, and rejects a negative or fractional value', () => {
-    expect(custom.parse(0)).toBe(0);
-    expect(custom.parse(undefined)).toBe(0);
-    expect(custom.parse(90)).toBe(90);
-    expect(custom.safeParse(-1).success).toBe(false);
-    expect(custom.safeParse(0.5).success).toBe(false);
-  });
-
-  it('advertises minimum 0, default 0, no maximum, and its own clamping sentence', () => {
+describe('limitSchema with cap sentences of its own', () => {
+  it('advertises its default, no maximum, and its own clamping sentence', () => {
     const rows = advertised(custom);
-    expect(rows).toMatchObject({ type: 'integer', minimum: 0, default: 0 });
+    expect(rows).toMatchObject({ type: 'integer', minimum: 1, default: 30 });
     expect(rows).not.toHaveProperty('maximum');
     expect(rows.description).toBe(
-      'Rows per server. Default 0. One call returns at most 30 per server; a larger value is served as 30, with a notice.',
+      'Rows per server. Default 30. One call returns at most 30 per server; a larger value is served as 30, with a notice.',
     );
+    expect(custom.parse(90)).toBe(90);
   });
 
   it('advertises and enforces its cap with its own strict sentence when BIORXIV_CLAMP_LIMITS=false', () => {
     process.env[FLAG] = 'false';
-    expect(advertised(custom)).toMatchObject({ minimum: 0, maximum: 30, default: 0 });
+    expect(advertised(custom)).toMatchObject({ minimum: 1, maximum: 30, default: 30 });
     expect(advertised(custom).description).toBe(
-      'Rows per server. Default 0. At most 30 per server.',
+      'Rows per server. Default 30. At most 30 per server.',
     );
     expect(custom.safeParse(31).error?.issues).toEqual([
       expect.objectContaining({ code: 'too_big', maximum: 30, inclusive: true }),
     ]);
     expect(custom.parse(30)).toBe(30);
-    expect(custom.parse(0)).toBe(0);
+    expect(custom.parse(1)).toBe(1);
   });
 });
 
@@ -188,7 +180,7 @@ describe('clampLimit', () => {
     ]);
   });
 
-  it('serves a value above the cap as the cap, with one log line naming `limit` and one count for the tool', () => {
+  it('serves a value above the cap as the cap, with one log line and one count for the tool', () => {
     const ctx = createMockContext();
     expect(clampLimit(500, { cap: 400, tool: 'some_tool' }, ctx)).toEqual({
       applied: 400,
@@ -198,25 +190,10 @@ describe('clampLimit', () => {
       {
         level: 'info',
         msg: 'Clamped limit',
-        data: { tool: 'some_tool', input: 'limit', requested: 500, applied: 400 },
+        data: { tool: 'some_tool', requested: 500, applied: 400 },
       },
     ]);
     expect(telemetry.adds).toEqual([{ value: 1, attributes: { 'mcp.tool.name': 'some_tool' } }]);
-  });
-
-  it('names the input it clamped when that is not `limit`', () => {
-    const ctx = createMockContext();
-    expect(clampLimit(90, { cap: 30, tool: 'some_tool', input: 'rows' }, ctx)).toEqual({
-      applied: 30,
-      clamped: true,
-    });
-    expect((ctx.log as MockContextLogger).calls).toEqual([
-      {
-        level: 'info',
-        msg: 'Clamped limit',
-        data: { tool: 'some_tool', input: 'rows', requested: 90, applied: 30 },
-      },
-    ]);
   });
 
   it.each([1, 10, 400])('passes %d through with no log line and no count', (requested) => {
