@@ -45,6 +45,7 @@ vi.mock('@/config/server-config.js', () => ({
     mailto: 'test@example.com',
     apiBaseUrl: 'https://api.biorxiv.org',
     europePmcBaseUrl: 'https://www.ebi.ac.uk/europepmc/webservices/rest',
+    clampLimits: true,
   }),
 }));
 

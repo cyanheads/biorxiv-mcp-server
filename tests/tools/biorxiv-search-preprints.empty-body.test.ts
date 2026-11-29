@@ -25,6 +25,7 @@ vi.mock('@/config/server-config.js', () => ({
   getServerConfig: () => ({
     apiBaseUrl: 'https://api.biorxiv.org',
     europePmcBaseUrl: 'https://www.ebi.ac.uk/europepmc/webservices/rest',
+    clampLimits: true,
   }),
 }));
 
@@ -156,6 +157,7 @@ describe('biorxiv_search_preprints — EuropePMC empty-body responses', () => {
 
   it.each([
     ['Bucher, G.', 'Bucher G'],
+    ['Bucher, G', 'Bucher G'],
     ['Doudna, J.A.', 'Doudna JA'],
     ['Doudna, J. A.', 'Doudna JA'],
     ['Doudna, Jennifer', 'Doudna Jennifer'],
@@ -194,7 +196,8 @@ describe('biorxiv_search_preprints — EuropePMC empty-body responses', () => {
     expect(first.structuredContent).toMatchObject({
       preprints: [],
       nextCursorMark: 'second',
-      notice: expect.stringContaining('none had a DOI'),
+      notice:
+        'EuropePMC returned 2 rows on this page without a DOI; they are not shown. Pass nextCursorMark as cursor_mark to continue the ranked list.',
     });
     expect(text(first)).toContain('second');
     expect(text(first)).not.toContain('all 3 matches were on earlier pages');
@@ -222,30 +225,86 @@ describe('biorxiv_search_preprints — EuropePMC empty-body responses', () => {
     expect(text(end)).toContain('all 1 matches');
   });
 
-  it.each([99, 100])(
-    'checks %i raw rows against the effective cap when limit exceeds 100',
+  it.each([399, 400])(
+    'checks %i raw rows against the effective cap when limit exceeds 400',
     async (rowCount) => {
       answerWith({
-        hitCount: 300,
+        hitCount: 900,
         nextCursorMark: 'next',
         resultList: {
           result: Array.from({ length: rowCount }, () => ({ title: 'Unlinked record' })),
         },
       });
-      const result = await run({ query: 'axolotl', limit: 250, cursor_mark: 'current' });
-      expect(result.structuredContent).toMatchObject({ queryEcho: { limit: 100 }, preprints: [] });
+      const result = await run({ query: 'axolotl', limit: 1000, cursor_mark: 'current' });
+      expect(result.structuredContent).toMatchObject({ queryEcho: { limit: 400 }, preprints: [] });
       const pageSize = new URL(http.calls[0]!.request.url).searchParams.get('pageSize');
-      expect(pageSize).toBe('100');
-      if (rowCount === 100) {
+      expect(pageSize).toBe('400');
+      // The count and the limit-cap sentence share the page's one notice.
+      expect(text(result)).toContain(
+        `EuropePMC returned ${rowCount} rows on this page without a DOI; they are not shown. A limit of 1000 is above the 400-result cap per call`,
+      );
+      if (rowCount === 400) {
         expect(result.structuredContent).toHaveProperty('nextCursorMark', 'next');
-        expect(text(result)).toContain('Pass nextCursorMark as cursor_mark');
+        expect(text(result)).toMatch(/pass nextCursorMark as cursor_mark/i);
+        // The raw page was full, so the page is truncated though it shows none.
+        expect(result.structuredContent).toMatchObject({ truncated: true, shown: 0, cap: 400 });
       } else {
         expect(result.structuredContent).not.toHaveProperty('nextCursorMark');
-        expect(text(result)).not.toContain('Pass nextCursorMark as cursor_mark');
+        expect(text(result)).not.toMatch(/pass nextCursorMark as cursor_mark/i);
+        expect(result.structuredContent).not.toHaveProperty('truncated');
       }
       expect(text(result)).not.toContain('were on earlier pages');
     },
   );
+
+  it('names the one row without a DOI on a mixed page, keeping the upstream total (#102)', async () => {
+    answerWith({
+      hitCount: 2,
+      resultList: {
+        result: [{ doi: '10.1101/049882', title: 'Indexed record' }, { title: 'Missing DOI' }],
+      },
+    });
+    const result = await run({ query: 'forest', server: 'biorxiv', limit: 3 });
+
+    expect(result.isError).toBeFalsy();
+    const notice = 'EuropePMC returned 1 row on this page without a DOI; it is not shown.';
+    // Scalar checks: a failing whole-object match here overflows the diff printer.
+    const structured = result.structuredContent as Record<string, unknown>;
+    const preprints = structured.preprints as { doi: string; enriched: boolean }[];
+    expect(preprints.map((p) => [p.doi, p.enriched])).toEqual([['10.1101/049882', true]]);
+    expect(structured.partial_results).toBe(false);
+    expect(structured.totalCount).toBe(2);
+    expect(structured.notice).toBe(notice);
+    expect(result.structuredContent).not.toHaveProperty('nextCursorMark');
+    expect(result.structuredContent).not.toHaveProperty('truncated');
+    expect(text(result)).toContain(`> ${notice}`);
+  });
+
+  it('keys truncated on the full raw page, not on the rows with a DOI (#102)', async () => {
+    const rows = Array.from({ length: 400 }, (_, i) =>
+      i === 250
+        ? { title: 'Unlinked record' }
+        : { doi: `10.1101/2024.01.01.${String(500000 + i)}`, title: `Record ${i}` },
+    );
+    answerWith({ hitCount: 900, nextCursorMark: 'next', resultList: { result: rows } });
+    const result = await run({ query: 'axolotl', limit: 450, include_abstract: false });
+
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as Record<string, unknown>;
+    expect((structured.preprints as unknown[]).length).toBe(399);
+    expect(structured.truncated).toBe(true);
+    expect(structured.shown).toBe(399);
+    expect(structured.cap).toBe(400);
+    expect(structured.nextCursorMark).toBe('next');
+    expect(structured.totalCount).toBe(900);
+    const notice = [
+      'EuropePMC returned 1 row on this page without a DOI; it is not shown.',
+      'A limit of 450 is above the 400-result cap per call, so this page holds up to 400 results — pass nextCursorMark as cursor_mark to continue the ranked list.',
+      'Results 101–399 were not enriched from bioRxiv/medRxiv — one call enriches only its first 100 ranked results — so they show EuropePMC metadata with enrichment_error "not_attempted". To have every result enriched, repeat this search with limit 100 or less and follow each page\'s nextCursorMark; for a few of them, pass their DOIs to biorxiv_get_preprint (up to 10 per call).',
+    ].join(' ');
+    expect(structured.notice).toBe(notice);
+    expect(text(result)).toContain('EuropePMC returned 1 row on this page without a DOI');
+  });
 
   it('uses 10 as the omitted limit while retaining abstracts, and passes through 25 explicitly', async () => {
     answerWith(POPULATED_BODY);
@@ -365,7 +424,8 @@ describe('biorxiv_search_preprints — EuropePMC empty-body responses', () => {
     expect(hint).not.toMatch(/cursor/i);
     const rendered = text(result);
     expect(rendered).toContain('no result list');
-    expect(rendered).toContain('(reason search_unavailable)');
+    expect(rendered).toContain('(reason search_unavailable · retryable)');
+    expect(error.data.retryable).toBe(true);
     expect(rendered).not.toContain('totalCount');
     expect(http.calls).toHaveLength(4);
   });
@@ -407,7 +467,7 @@ describe('biorxiv_search_preprints — EuropePMC empty-body responses', () => {
     expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
     expect(error.data.reason).toBe('search_unavailable');
     expect(error.message).toContain('no result list');
-    expect(text(result)).toContain('(reason search_unavailable)');
+    expect(text(result)).toContain('(reason search_unavailable · retryable)');
     expect(sentPages()).toEqual(['garbage!!!', 'garbage!!!', 'garbage!!!', 'garbage!!!', '*']);
   });
 
@@ -447,7 +507,7 @@ describe('biorxiv_search_preprints — EuropePMC empty-body responses', () => {
     expect(error.message).toContain('Status: 503');
     const rendered = text(result);
     expect(rendered).toContain('Status: 503');
-    expect(rendered).toContain('(reason search_unavailable)');
+    expect(rendered).toContain('(reason search_unavailable · retryable)');
     expect(rendered).toContain('biorxiv_list_recent');
     expect(sentPages()).toEqual(['garbage', 'garbage', 'garbage', 'garbage', '*']);
   });
@@ -456,7 +516,7 @@ describe('biorxiv_search_preprints — EuropePMC empty-body responses', () => {
     answerPages(outage, outage);
     const result = await run({ query: 'CRISPR' });
     expect(errorOf(result).data.reason).toBe('search_unavailable');
-    expect(text(result)).toContain('(reason search_unavailable)');
+    expect(text(result)).toContain('(reason search_unavailable · retryable)');
     expect(sentPages()).toEqual(['*', '*', '*', '*']);
   });
 

@@ -26,37 +26,63 @@
  * matches, as `search_unavailable`. A cursor page that every attempt fails with
  * that body or with HTTP 503 — EuropePMC's answer to a token it does not
  * recognize, and to an outage alike — is `invalid_cursor_mark` instead when one
- * extra request, the same query's first page, answers.
+ * extra request, the same query's first page, answers. `search_unavailable` is
+ * retryable except after an HTTP 4xx other than 408 or 429: EuropePMC refused
+ * the search itself, so the hint says to change it (for a 414, to shorten it).
+ *
+ * A EuropePMC row without a DOI cannot be enriched or looked up, so it is left
+ * out and the notice counts it; continuation and the truncation fields still
+ * read the raw page, as `nextCursorMark` does.
  *
  * `include_abstract` (default true) drops only the abstract, from enriched and
  * fallback records alike. The ranked search's `lite` records carry no abstract,
- * so when abstracts are requested and any record fell back to EuropePMC
- * metadata, their abstracts come from one DOI-keyed `core` lookup; a fully
- * enriched page never makes it. That lookup degrades like enrichment does — a
- * failure leaves those records without an abstract and says so in the notice.
- * A cancelled call is neither: once the caller's signal fires, the
+ * so when abstracts are requested, fallback records get theirs from DOI-keyed
+ * `core` lookups: one for the records past the enrichment bound, started
+ * beside enrichment because they wait on none of it, and one after enrichment
+ * for the records whose enrichment failed. A page of 100 or fewer that fully
+ * enriches makes neither. Each lookup degrades like enrichment does — a failure
+ * leaves the records it covered without an abstract, and the notice counts
+ * them. A cancelled call is neither: once the caller's signal fires, the
  * cancellation is rethrown instead of a degraded record or notice.
  *
- * One call reads at most 100 ranked results, which also bounds the enrichment
- * fan-out and the abstract lookup. A `limit` above 100 serves 100, with a
- * notice and the truncation fields; `nextCursorMark` continues the list.
+ * One call reads at most 400 ranked results, which also bounds the abstract
+ * lookups; a `limit` above 400 serves 400, with a notice and the truncation
+ * fields (`limit-clamp.ts`; `BIORXIV_CLAMP_LIMITS=false` rejects it instead).
+ * `nextCursorMark` continues the list. Only the first 100 are enriched, so a
+ * page of any size sends no more `/details` lookups than a 100-row page does:
+ * each record past them keeps its EuropePMC metadata and abstract, marked
+ * `enrichment_error: "not_attempted"`, and the notice names both ways to enrich
+ * them — paging with a `limit` of 100 or less, or biorxiv_get_preprint for a few.
+ *
+ * `author` reaches the `AUTH:` phrase through `normalizeAuthor`, which strips
+ * double quotes, so an author of nothing else names no one: beside a query it
+ * is ignored and the notice names it, and on its own it fails validation, as no
+ * author does.
  * @module mcp-server/tools/definitions/biorxiv-search-preprints.tool
  */
 
-import { tool, z } from '@cyanheads/mcp-ts-core';
+import { type Context, tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { clampLimit, limitSchema } from '@/mcp-server/tools/utils/limit-clamp.js';
 import { getBiorxivApiService } from '@/services/biorxiv/biorxiv-service.js';
 import type { BiorxivServer, PreprintRevision } from '@/services/biorxiv/types.js';
-import { getEuropePmcService } from '@/services/europe-pmc/europe-pmc-service.js';
+import {
+  type EuropePmcService,
+  getEuropePmcService,
+} from '@/services/europe-pmc/europe-pmc-service.js';
+import { normalizeAuthor } from '@/services/europe-pmc/normalize-author.js';
 import { querySyntaxHint } from '@/services/europe-pmc/query-syntax-hint.js';
 import {
   DEFAULT_SEARCH_LIMIT,
+  type EuropePmcResult,
   type EuropePmcSearchResult,
+  MAX_ENRICHED_RESULTS,
   MAX_SEARCH_LIMIT,
 } from '@/services/europe-pmc/types.js';
 import {
   BIORXIV_DOI_PREFIXES,
+  type CallDeadline,
   describeWait,
   escapeMarkdown,
   findRateLimit,
@@ -69,7 +95,7 @@ import {
 const blankAsUnset = <T extends z.ZodType>(schema: T) =>
   z.preprocess((value) => (value === '' ? undefined : value), schema);
 
-type EnrichmentError = 'service_error' | 'not_found' | 'rate_limited';
+type EnrichmentError = 'service_error' | 'not_found' | 'rate_limited' | 'not_attempted';
 
 type EnrichedPreprint = {
   doi: string;
@@ -97,7 +123,53 @@ const ENRICHMENT_ERROR_NOTES: Record<EnrichmentError, string> = {
   rate_limited:
     'bioRxiv enrichment was rate-limited by api.biorxiv.org (HTTP 429) — wait and retry to enrich this record.',
   not_found: 'DOI not indexed on target server — EuropePMC metadata shown.',
+  not_attempted: `Not enriched — one call enriches only its first ${MAX_ENRICHED_RESULTS} ranked results; EuropePMC metadata shown. biorxiv_get_preprint returns the full record.`,
 };
+
+/** A record shown with EuropePMC metadata alone; its abstract, when requested, is attached from one core lookup. */
+function fallbackRecord(epResult: EuropePmcResult, error: EnrichmentError): EnrichedPreprint {
+  return {
+    doi: epResult.doi,
+    ...(epResult.title && { title: epResult.title }),
+    ...(epResult.authors && { authors: epResult.authors }),
+    ...(epResult.publishedDate && { date: epResult.publishedDate }),
+    enriched: false,
+    enrichment_error: error,
+  };
+}
+
+/** A core abstract lookup that failed, with the number of records it left without an abstract. */
+type AbstractLookupFailure = { records: number; error: unknown };
+
+/**
+ * Attaches to `records` the abstracts one DOI-keyed core lookup finds. A
+ * failure is returned rather than thrown, so a lookup started before another
+ * await never rejects unobserved; the caller reads it once every lookup has
+ * settled, after checking for cancellation.
+ */
+async function attachAbstracts(
+  epmc: Pick<EuropePmcService, 'getAbstracts'>,
+  records: EnrichedPreprint[],
+  deadline: CallDeadline,
+  ctx: Context,
+): Promise<AbstractLookupFailure | undefined> {
+  if (records.length === 0) return undefined;
+  let abstracts: Map<string, string>;
+  try {
+    abstracts = await epmc.getAbstracts(
+      records.map((p) => p.doi),
+      deadline,
+      ctx,
+    );
+  } catch (error) {
+    return { records: records.length, error };
+  }
+  for (const p of records) {
+    const abstract = abstracts.get(p.doi.toLowerCase());
+    if (abstract) p.abstract = abstract;
+  }
+  return undefined;
+}
 
 // Upstream free text — bioRxiv's and EuropePMC's alike — is escaped as it is
 // interpolated so it renders literally; DOIs and URLs stay raw because agents
@@ -115,6 +187,11 @@ function formatResult(p: EnrichedPreprint): string {
     if (p.license) lines.push(`**License:** ${escapeMarkdown(p.license)}`);
     if (p.date) lines.push(`**Date:** ${p.date}`);
     if (p.version) lines.push(`**Version:** ${p.version}`);
+    if (p.revisionCount !== undefined) {
+      lines.push(
+        `**Revisions:** ${p.revisionCount}${p.revisionCount > 1 ? ' — latest shown' : ''}`,
+      );
+    }
     if (p.authors) lines.push(`**Authors:** ${escapeMarkdown(p.authors)}`);
     if (p.authorCorresponding)
       lines.push(`**Corresponding:** ${escapeMarkdown(p.authorCorresponding)}`);
@@ -124,8 +201,6 @@ function formatResult(p: EnrichedPreprint): string {
     if (p.publishedJournalDoi) lines.push(`**Published DOI:** ${p.publishedJournalDoi}`);
     if (p.jatsxmlUrl) lines.push(`**JATS XML:** ${p.jatsxmlUrl}`);
     if (p.abstract) lines.push(`\n**Abstract:** ${escapeMarkdown(p.abstract)}`);
-    if (p.revisionCount !== undefined && p.revisionCount > 1)
-      lines.push(`\n*${p.revisionCount} revisions — latest shown.*`);
   } else {
     // EuropePMC-only fallback when bioRxiv enrichment failed
     if (p.authors) lines.push(`**Authors:** ${escapeMarkdown(p.authors)}`);
@@ -139,7 +214,7 @@ function formatResult(p: EnrichedPreprint): string {
 
 export const biorxivSearchPreprintsTool = tool('biorxiv_search_preprints', {
   title: 'Search Preprints by Keyword',
-  description: `Search preprints by keyword and/or author using EuropePMC for relevance ranking, then enrich matching DOIs with full bioRxiv/medRxiv metadata. Provide a keyword query, an author name, or both — author maps to an EuropePMC AUTH: field query and is ANDed with the keyword query. Covers both servers by default. EuropePMC indexes new preprints within 1–2 days of posting; for preprints posted within the last day, prefer biorxiv_list_recent. The default page requests ${DEFAULT_SEARCH_LIMIT} results with abstracts. Set include_abstract: false to omit them, or use biorxiv_get_preprint for abstracts for up to 10 DOIs per call. A EuropePMC rate limit (HTTP 429) fails the call with a retryable rate_limited error carrying the wait in seconds — a rate-limited metadata enrichment does not, and instead marks the affected record enrichment_error: "rate_limited".`,
+  description: `Search preprints by keyword and/or author using EuropePMC for relevance ranking, then enrich matching DOIs with full bioRxiv/medRxiv metadata. Provide a keyword query, an author name, or both — author maps to an EuropePMC AUTH: field query and is ANDed with the keyword query. Covers both servers by default. EuropePMC indexes new preprints within 1–2 days of posting; for preprints posted within the last day, prefer biorxiv_list_recent. The default page requests ${DEFAULT_SEARCH_LIMIT} results with abstracts. One call returns up to ${MAX_SEARCH_LIMIT} results and enriches the first ${MAX_ENRICHED_RESULTS}; results past those keep their EuropePMC metadata and abstract, marked enrichment_error: "not_attempted" — page with a limit of ${MAX_ENRICHED_RESULTS} or less and nextCursorMark to have every result enriched, or pass a few of their DOIs to biorxiv_get_preprint for the full records. Set include_abstract: false to omit abstracts, or use biorxiv_get_preprint for abstracts for up to 10 DOIs per call. A EuropePMC rate limit (HTTP 429) fails the call with a retryable rate_limited error carrying the wait in seconds — a rate-limited metadata enrichment does not, and instead marks the affected record enrichment_error: "rate_limited".`,
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   // biorxiv_list_recent spells its date bounds start_date / end_date.
@@ -157,7 +232,7 @@ export const biorxivSearchPreprintsTool = tool('biorxiv_search_preprints', {
         .string()
         .optional()
         .describe(
-          'Author name to filter by, mapped to a EuropePMC AUTH:"…" field query and ANDed with the keyword query. Citation forms such as "Doudna, J. A." and "Doudna, Jennifer" are normalized. Plain forms such as "Jennifer Doudna" and "Doudna JA" are accepted. Optional when query is provided.',
+          'Author name to filter by, mapped to a EuropePMC AUTH:"…" field query and ANDed with the keyword query. Citation forms such as "Doudna, J. A.", "Doudna, J A", and "Doudna, Jennifer" are normalized. Plain forms such as "Jennifer Doudna" and "Doudna JA" are accepted. Double quotes are stripped. Optional when query is provided.',
         ),
       server: z
         .enum(['biorxiv', 'medrxiv', 'both'])
@@ -177,15 +252,12 @@ export const biorxivSearchPreprintsTool = tool('biorxiv_search_preprints', {
           .regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD, e.g. 2025-03-04')
           .optional(),
       ).describe('Latest first-publication date filter (YYYY-MM-DD).'),
-      limit: z
-        .number()
-        .int()
-        .min(1)
-        .max(1000)
-        .default(DEFAULT_SEARCH_LIMIT)
-        .describe(
-          `Maximum results to return. Defaults to ${DEFAULT_SEARCH_LIMIT}. Up to ${MAX_SEARCH_LIMIT} per call: a larger value requests ${MAX_SEARCH_LIMIT} and says so, and nextCursorMark continues the ranked list.`,
-        ),
+      limit: limitSchema({
+        cap: MAX_SEARCH_LIMIT,
+        defaultLimit: DEFAULT_SEARCH_LIMIT,
+        describe: (capRule) =>
+          `Maximum results to return. Defaults to ${DEFAULT_SEARCH_LIMIT}. ${capRule} nextCursorMark continues the ranked list. Only the first ${MAX_ENRICHED_RESULTS} results of a call are enriched from bioRxiv/medRxiv; the rest carry enrichment_error: "not_attempted", so a limit of ${MAX_ENRICHED_RESULTS} or less, paged with nextCursorMark, enriches every result.`,
+      }),
       include_abstract: z
         .boolean()
         .default(true)
@@ -199,8 +271,23 @@ export const biorxivSearchPreprintsTool = tool('biorxiv_search_preprints', {
           'Opaque page token for ranked EuropePMC results. Omit for the first page; pass the nextCursorMark returned by a prior call to fetch the next page. Pages through the same ranked list rather than raising limit. A token EuropePMC does not recognize fails with invalid_cursor_mark.',
         ),
     })
-    .refine((v) => Boolean(v.query?.trim()) || Boolean(v.author?.trim()), {
-      message: 'Provide at least one of query or author (with non-whitespace content).',
+    .check((payload) => {
+      const { query, author } = payload.value;
+      if (query?.trim()) return;
+      if (!author?.trim()) {
+        payload.issues.push({
+          code: 'custom',
+          input: payload.value,
+          message: 'Provide at least one of query or author (with non-whitespace content).',
+        });
+      } else if (!normalizeAuthor(author)) {
+        payload.issues.push({
+          code: 'custom',
+          input: payload.value,
+          message:
+            'author holds nothing besides double quotes, which are stripped from the AUTH: phrase, so it names no author. Provide an author name, or a query to search without one.',
+        });
+      }
     }),
 
   output: z.object({
@@ -232,7 +319,7 @@ export const biorxivSearchPreprintsTool = tool('biorxiv_search_preprints', {
               .array(z.string().describe('One award value as upstream records it.'))
               .optional()
               .describe(
-                'Grant award numbers from the funding statement, verbatim and deduplicated — one value can hold several grants run together without a separator. Absent when none, and on EuropePMC-only fallback records. Funder names are not included: api.biorxiv.org attributes them to unrelated organizations.',
+                'Grant award numbers from the funding statement, verbatim and deduplicated — one value can hold several grants run together without a separator. Absent when none, and on EuropePMC-only fallback records. Funder names are not included.',
               ),
             publishedJournalDoi: z
               .string()
@@ -250,10 +337,10 @@ export const biorxivSearchPreprintsTool = tool('biorxiv_search_preprints', {
                 'True when full bioRxiv metadata was available; false for EuropePMC-only fallback.',
               ),
             enrichment_error: z
-              .enum(['service_error', 'not_found', 'rate_limited'])
+              .enum(['service_error', 'not_found', 'rate_limited', 'not_attempted'])
               .optional()
               .describe(
-                'Reason enrichment was unavailable: "service_error" (transient — retry may help), "rate_limited" (api.biorxiv.org returned HTTP 429 — wait before retrying, and expect the other preprint metadata tools to be limited too), or "not_found" (DOI not indexed on target server — EuropePMC fallback is authoritative). Only present when enriched is false.',
+                `Reason enrichment was unavailable: "service_error" (transient — retry may help), "rate_limited" (api.biorxiv.org returned HTTP 429 — wait before retrying, and expect the other preprint metadata tools to be limited too), "not_found" (DOI not indexed on target server — EuropePMC fallback is authoritative), or "not_attempted" (past the first ${MAX_ENRICHED_RESULTS} ranked results of the call, so never looked up — page with a limit of ${MAX_ENRICHED_RESULTS} or less to have every result enriched, or pass the DOI to biorxiv_get_preprint for the full record). Only present when enriched is false.`,
               ),
             revisionCount: z
               .number()
@@ -266,7 +353,7 @@ export const biorxivSearchPreprintsTool = tool('biorxiv_search_preprints', {
     partial_results: z
       .boolean()
       .describe(
-        'True when one or more DOIs failed bioRxiv enrichment and fell back to EuropePMC metadata.',
+        `True when one or more results show EuropePMC metadata only — their bioRxiv enrichment failed, or, past the first ${MAX_ENRICHED_RESULTS} ranked results, was not attempted. enrichment_error on each says which.`,
       ),
   }),
 
@@ -300,7 +387,7 @@ export const biorxivSearchPreprintsTool = tool('biorxiv_search_preprints', {
         limit: z
           .number()
           .describe(
-            'Maximum results requested from EuropePMC: the limit input, capped at 100 per call.',
+            `Maximum results requested from EuropePMC: the limit input, capped at ${MAX_SEARCH_LIMIT} per call.`,
           ),
       })
       .describe(
@@ -310,19 +397,19 @@ export const biorxivSearchPreprintsTool = tool('biorxiv_search_preprints', {
       .string()
       .optional()
       .describe(
-        'Explains an empty page, including exhausted cursors, rows without DOIs, query syntax hints, or suggestions to broaden a search. Also covers limits above the per-call cap and abstracts unavailable for results shown with EuropePMC metadata only.',
+        `Explains an empty page, including exhausted cursors, query syntax hints, or suggestions to broaden a search. Counts the rows EuropePMC returned without a DOI on any page, which are left out of preprints. Also covers limits above the per-call cap, results past the first ${MAX_ENRICHED_RESULTS} left unenriched, and abstracts unavailable for results shown with EuropePMC metadata only.`,
       ),
     truncated: z
       .boolean()
       .optional()
       .describe(
-        'True when limit asked for more than the 100 results one call returns and this page holds all 100 — continue with nextCursorMark.',
+        `True when limit asked for more than the ${MAX_SEARCH_LIMIT} results one call returns and EuropePMC returned a full page of ${MAX_SEARCH_LIMIT} rows — continue with nextCursorMark. Rows without a DOI are not shown, so shown can sit below cap.`,
       ),
     shown: z.number().optional().describe('Results on this page. Set with truncated.'),
     cap: z
       .number()
       .optional()
-      .describe('Results one call returns at most (100). Set with truncated.'),
+      .describe(`Results one call returns at most (${MAX_SEARCH_LIMIT}). Set with truncated.`),
   },
 
   // Keep query strings literal in structuredContent and escape at the Markdown boundary.
@@ -370,7 +457,8 @@ export const biorxivSearchPreprintsTool = tool('biorxiv_search_preprints', {
     {
       reason: 'search_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'EuropePMC search endpoint is unreachable, returns a server error, or answers without a result list on every retry. On a cursor_mark page, HTTP 503 or a missing result list on every retry is this reason only when the first page of the same query fails too, or no time is left to check it.',
+      retryable: true,
+      when: 'EuropePMC search endpoint is unreachable, returns a server error, or answers without a result list on every retry; or it refuses the search with an HTTP 4xx other than 408 or 429, which is not retryable — the search has to change. On a cursor_mark page, HTTP 503 or a missing result list on every retry is this reason only when the first page of the same query fails too, or no time is left to check it.',
       recovery:
         'EuropePMC may be temporarily unavailable. Retry after a short delay or use biorxiv_list_recent with a date range instead.',
     },
@@ -426,9 +514,13 @@ export const biorxivSearchPreprintsTool = tool('biorxiv_search_preprints', {
 
     const epmc = getEuropePmcService();
     const biorxiv = getBiorxivApiService();
-    // One budget for the search, enrichment, and abstract lookup, which run one after another.
+    // One budget for the search, enrichment, and both abstract lookups.
     const deadline = startCallDeadline();
-    const limit = Math.min(input.limit, MAX_SEARCH_LIMIT);
+    const { applied: limit, clamped } = clampLimit(
+      input.limit,
+      { cap: MAX_SEARCH_LIMIT, tool: 'biorxiv_search_preprints' },
+      ctx,
+    );
 
     // Step 1: EuropePMC relevance search
     let epmcSearchResult: EuropePmcSearchResult;
@@ -476,6 +568,25 @@ export const biorxivSearchPreprintsTool = tool('biorxiv_search_preprints', {
           { cause },
         );
       }
+      // Any other 4xx but a 408 timeout (a 429 left above) is EuropePMC refusing
+      // this search itself: sent again unchanged, it fails the same way.
+      const status = err instanceof McpError ? err.data?.status : undefined;
+      if (typeof status === 'number' && status >= 400 && status < 500 && status !== 408) {
+        throw ctx.fail(
+          'search_unavailable',
+          `EuropePMC search failed: ${cause.message}`,
+          {
+            retryable: false,
+            recovery: {
+              hint:
+                status === 414
+                  ? 'The query is too long for EuropePMC (HTTP 414). Shorten it, or split its terms across several biorxiv_search_preprints calls.'
+                  : `EuropePMC refused this search with HTTP ${status}, so sending it again unchanged fails the same way. Check the query against EuropePMC search syntax, or simplify it.`,
+            },
+          },
+          { cause },
+        );
+      }
       throw ctx.fail('search_unavailable', `EuropePMC search failed: ${cause.message}`, undefined, {
         cause,
       });
@@ -502,15 +613,21 @@ export const biorxivSearchPreprintsTool = tool('biorxiv_search_preprints', {
       limit,
     };
 
-    if (epmcResults.length === 0) {
+    // ctx.enrich.notice is last-wins, so every qualification is collected here
+    // and flushed as one string.
+    const notices: string[] = [];
+    // An author that is not blank yet normalizes to nothing held only double
+    // quotes, so the query ran alone; the refinement guarantees there is one.
+    const suppliedAuthor = input.author?.trim();
+    if (suppliedAuthor && !normalizeAuthor(suppliedAuthor)) {
+      notices.push(
+        `Ignored author ${suppliedAuthor}: it holds nothing besides double quotes, which are stripped from the AUTH: phrase, so these results match the query alone.`,
+      );
+    }
+
+    if (rowCount === 0) {
       ctx.enrich.total(hitCount);
       ctx.enrich({ queryEcho, ...(nextCursorMark && { nextCursorMark }) });
-      if (rowCount > 0) {
-        ctx.enrich.notice(
-          `EuropePMC returned rows on this page, but none had a DOI.${nextCursorMark ? ' Pass nextCursorMark as cursor_mark to continue the ranked list.' : ''}`,
-        );
-        return { preprints: [], partial_results: false };
-      }
       const pastEnd = !!cursor && cursor !== '*' && hitCount > 0;
       const syntaxHint =
         upstreamHitCount === 0 && input.query ? querySyntaxHint(input.query) : undefined;
@@ -522,153 +639,176 @@ export const biorxivSearchPreprintsTool = tool('biorxiv_search_preprints', {
           ...(input.query ? [`"${input.query}"`] : []),
           ...(author ? [`author "${author}"`] : []),
         ].join(' and ') || 'the given criteria';
-      ctx.enrich.notice(
+      notices.push(
         pastEnd
           ? `No results past this cursor_mark — all ${hitCount} matches were on earlier pages. Omit cursor_mark to start again from the first page.`
           : `No preprints matched ${criteria}${input.date_from || input.date_to ? ' in the specified date range' : ''}. ${guidance}`,
       );
+      ctx.enrich.notice(notices.join(' '));
       return {
         preprints: [],
         partial_results: false,
       };
     }
 
-    // Step 2: Enrich each DOI via bioRxiv API in parallel
-    const enriched = await Promise.all(
-      epmcResults.map(async (epResult): Promise<EnrichedPreprint> => {
-        const doi = epResult.doi;
-        const isBiorxivDoi = BIORXIV_DOI_PREFIXES.some((p) => doi.startsWith(p));
+    // Rows without a DOI are left out, so the page can hold fewer results than
+    // EuropePMC returned, or none; the count keeps that from reading as fewer
+    // matches. A page with none left needs the continuation said here, unless
+    // the limit-cap sentence below already says it.
+    const omitted = rowCount - epmcResults.length;
+    if (omitted > 0) {
+      const continuation =
+        epmcResults.length === 0 && nextCursorMark && !clamped
+          ? ' Pass nextCursorMark as cursor_mark to continue the ranked list.'
+          : '';
+      notices.push(
+        `EuropePMC returned ${omitted} ${omitted === 1 ? 'row' : 'rows'} on this page without a DOI; ${omitted === 1 ? 'it is' : 'they are'} not shown.${continuation}`,
+      );
+    }
 
-        // Determine which server(s) to enrich against
-        let revisions: PreprintRevision[] = [];
-        // Every rejection from whichever enrichment path ran. A DOI that came back
-        // empty from one server while the other never answered is not "not indexed"
-        // — that is an absence neither server established.
-        const rejections: unknown[] = [];
+    // Step 2: Enrich the first MAX_ENRICHED_RESULTS DOIs via the bioRxiv API in
+    // parallel; the rest keep their EuropePMC metadata, never looked up. Their
+    // abstracts wait on no enrichment, so their lookup starts now, beside it:
+    // started after, it would find the budget gone whenever one /details lookup
+    // stalls, and every one of them would lose its abstract.
+    const notAttempted = epmcResults
+      .slice(MAX_ENRICHED_RESULTS)
+      .map((epResult) => fallbackRecord(epResult, 'not_attempted'));
+    const notAttemptedLookup = input.include_abstract
+      ? attachAbstracts(epmc, notAttempted, deadline, ctx)
+      : undefined;
+    const attempted = await Promise.all(
+      epmcResults
+        .slice(0, MAX_ENRICHED_RESULTS)
+        .map(async (epResult): Promise<EnrichedPreprint> => {
+          const doi = epResult.doi;
+          const isBiorxivDoi = BIORXIV_DOI_PREFIXES.some((p) => doi.startsWith(p));
 
-        try {
-          if (input.server === 'biorxiv') {
-            revisions = await biorxiv.getDetails(doi, 'biorxiv', deadline, ctx);
-          } else if (input.server === 'medrxiv') {
-            // DOI prefix is not a reliable discriminator — both servers share 10.1101/.
-            revisions = await biorxiv.getDetails(doi, 'medrxiv', deadline, ctx);
-          } else {
-            // server='both': use DOI prefix as a hint to avoid a redundant call,
-            // but fall back to trying both when the prefix is ambiguous.
-            if (isBiorxivDoi) {
+          // Determine which server(s) to enrich against
+          let revisions: PreprintRevision[] = [];
+          // Every rejection from whichever enrichment path ran. A DOI that came back
+          // empty from one server while the other never answered is not "not indexed"
+          // — that is an absence neither server established.
+          const rejections: unknown[] = [];
+
+          try {
+            if (input.server === 'biorxiv') {
               revisions = await biorxiv.getDetails(doi, 'biorxiv', deadline, ctx);
-              // If bioRxiv returned nothing, this DOI may actually live on medRxiv.
-              if (revisions.length === 0) {
-                revisions = await biorxiv.getDetails(doi, 'medrxiv', deadline, ctx);
-              }
+            } else if (input.server === 'medrxiv') {
+              // DOI prefix is not a reliable discriminator — both servers share 10.1101/.
+              revisions = await biorxiv.getDetails(doi, 'medrxiv', deadline, ctx);
             } else {
-              // Both in parallel, settling on the server that holds the DOI; only
-              // the lookups that had answered by then are read for a failure.
-              const { hit, outcomes } = await firstHit(
-                (['biorxiv', 'medrxiv'] as const).map(
-                  (server) => (signal: AbortSignal) =>
-                    biorxiv.getDetails(doi, server, deadline, ctx, signal),
-                ),
-                (found) => found.length > 0,
-                ctx.signal,
-              );
-              if (hit) revisions = hit.value;
-              for (const r of outcomes) if (r?.status === 'rejected') rejections.push(r.reason);
+              // server='both': use DOI prefix as a hint to avoid a redundant call,
+              // but fall back to trying both when the prefix is ambiguous.
+              if (isBiorxivDoi) {
+                revisions = await biorxiv.getDetails(doi, 'biorxiv', deadline, ctx);
+                // If bioRxiv returned nothing, this DOI may actually live on medRxiv.
+                if (revisions.length === 0) {
+                  revisions = await biorxiv.getDetails(doi, 'medrxiv', deadline, ctx);
+                }
+              } else {
+                // Both in parallel, settling on the server that holds the DOI; only
+                // the lookups that had answered by then are read for a failure.
+                const { hit, outcomes } = await firstHit(
+                  (['biorxiv', 'medrxiv'] as const).map(
+                    (server) => (signal: AbortSignal) =>
+                      biorxiv.getDetails(doi, server, deadline, ctx, signal),
+                  ),
+                  (found) => found.length > 0,
+                  ctx.signal,
+                );
+                if (hit) revisions = hit.value;
+                for (const r of outcomes) if (r?.status === 'rejected') rejections.push(r.reason);
+              }
             }
+          } catch (err) {
+            rejections.push(err);
           }
-        } catch (err) {
-          rejections.push(err);
-        }
 
-        const latest = revisions.at(-1);
-        if (!latest) {
-          // A rate limit still degrades to EuropePMC metadata like every other
-          // enrichment failure — it is only labelled apart, so the caller knows a
-          // wait (not a different query) is what makes the retry succeed.
-          const enrichmentError: EnrichmentError =
-            rejections.length === 0
-              ? 'not_found'
-              : findRateLimit(rejections)
-                ? 'rate_limited'
-                : 'service_error';
-          // Its abstract, when requested, is attached below from one core lookup.
+          const latest = revisions.at(-1);
+          if (!latest) {
+            // A rate limit still degrades to EuropePMC metadata like every other
+            // enrichment failure — it is only labelled apart, so the caller knows a
+            // wait (not a different query) is what makes the retry succeed.
+            const enrichmentError: EnrichmentError =
+              rejections.length === 0
+                ? 'not_found'
+                : findRateLimit(rejections)
+                  ? 'rate_limited'
+                  : 'service_error';
+            return fallbackRecord(epResult, enrichmentError);
+          }
           return {
             doi,
-            ...(epResult.title && { title: epResult.title }),
-            ...(epResult.authors && { authors: epResult.authors }),
-            ...(epResult.publishedDate && { date: epResult.publishedDate }),
-            enriched: false,
-            enrichment_error: enrichmentError,
+            ...(latest.title && { title: latest.title }),
+            ...(latest.authors && { authors: latest.authors }),
+            ...(latest.authorCorresponding && { authorCorresponding: latest.authorCorresponding }),
+            ...(latest.authorCorrespondingInstitution && {
+              authorCorrespondingInstitution: latest.authorCorrespondingInstitution,
+            }),
+            ...(latest.date && { date: latest.date }),
+            ...(latest.version && { version: latest.version }),
+            ...(latest.type && { type: latest.type }),
+            ...(latest.license && { license: latest.license }),
+            ...(latest.category && { category: latest.category }),
+            server: latest.server,
+            ...(latest.jatsxmlUrl && { jatsxmlUrl: latest.jatsxmlUrl }),
+            ...(latest.awards && { awards: latest.awards }),
+            ...(latest.publishedJournalDoi && { publishedJournalDoi: latest.publishedJournalDoi }),
+            ...(input.include_abstract && latest.abstract && { abstract: latest.abstract }),
+            enriched: true,
+            revisionCount: revisions.length,
           };
-        }
-        return {
-          doi,
-          ...(latest.title && { title: latest.title }),
-          ...(latest.authors && { authors: latest.authors }),
-          ...(latest.authorCorresponding && { authorCorresponding: latest.authorCorresponding }),
-          ...(latest.authorCorrespondingInstitution && {
-            authorCorrespondingInstitution: latest.authorCorrespondingInstitution,
-          }),
-          ...(latest.date && { date: latest.date }),
-          ...(latest.version && { version: latest.version }),
-          ...(latest.type && { type: latest.type }),
-          ...(latest.license && { license: latest.license }),
-          ...(latest.category && { category: latest.category }),
-          server: latest.server,
-          ...(latest.jatsxmlUrl && { jatsxmlUrl: latest.jatsxmlUrl }),
-          ...(latest.awards && { awards: latest.awards }),
-          ...(latest.publishedJournalDoi && { publishedJournalDoi: latest.publishedJournalDoi }),
-          ...(input.include_abstract && latest.abstract && { abstract: latest.abstract }),
-          enriched: true,
-          revisionCount: revisions.length,
-        };
-      }),
+        }),
     );
+
+    // Step 3: abstracts for the records whose enrichment failed, from a second
+    // core lookup. Both lookups degrade like enrichment does: the records they
+    // cover stand without an abstract, and the notice counts them.
+    const failedEnrichment = attempted.filter((p) => !p.enriched);
+    const abstractFailures = (
+      await Promise.all([
+        notAttemptedLookup,
+        input.include_abstract ? attachAbstracts(epmc, failedEnrichment, deadline, ctx) : undefined,
+      ])
+    ).filter((failure) => failure !== undefined);
     // A cancelled call is not a degraded result, whichever lookup the abort reached.
     ctx.signal.throwIfAborted();
 
-    // ctx.enrich.notice is last-wins, so every qualification is collected here
-    // and flushed as one string.
-    const notices: string[] = [];
-    if (input.limit > MAX_SEARCH_LIMIT) {
+    const enriched = [...attempted, ...notAttempted];
+    if (clamped) {
       notices.push(
         `A limit of ${input.limit} is above the ${MAX_SEARCH_LIMIT}-result cap per call, so this page holds up to ${MAX_SEARCH_LIMIT} results${nextCursorMark ? ' — pass nextCursorMark as cursor_mark to continue the ranked list' : ''}.`,
       );
     }
+    if (notAttempted.length > 0) {
+      const first = MAX_ENRICHED_RESULTS + 1;
+      notices.push(
+        notAttempted.length === 1
+          ? `Result ${first} was not enriched from bioRxiv/medRxiv — one call enriches only its first ${MAX_ENRICHED_RESULTS} ranked results — so it shows EuropePMC metadata with enrichment_error "not_attempted". Pass its DOI to biorxiv_get_preprint for the full record, or repeat this search with limit ${MAX_ENRICHED_RESULTS} or less and follow each page's nextCursorMark to have every result enriched.`
+          : `Results ${first}–${enriched.length} were not enriched from bioRxiv/medRxiv — one call enriches only its first ${MAX_ENRICHED_RESULTS} ranked results — so they show EuropePMC metadata with enrichment_error "not_attempted". To have every result enriched, repeat this search with limit ${MAX_ENRICHED_RESULTS} or less and follow each page's nextCursorMark; for a few of them, pass their DOIs to biorxiv_get_preprint (up to 10 per call).`,
+      );
+    }
 
-    // Step 3: abstracts for fallback records. The lite search carried none, so
-    // they come from one core lookup keyed by those DOIs. A failure degrades
-    // like enrichment does: the records stand without an abstract, and the
-    // notice says why.
-    const fallback = enriched.filter((p) => !p.enriched);
-    if (input.include_abstract && fallback.length > 0) {
-      try {
-        const abstracts = await epmc.getAbstracts(
-          fallback.map((p) => p.doi),
-          deadline,
-          ctx,
-        );
-        for (const p of fallback) {
-          const abstract = abstracts.get(p.doi.toLowerCase());
-          if (abstract) p.abstract = abstract;
-        }
-      } catch (err) {
-        ctx.signal.throwIfAborted();
-        ctx.log.warning('EuropePMC abstract lookup failed', { error: String(err) });
-        const rateLimit = findRateLimit([err]);
-        const n = fallback.length;
-        const why = rateLimit
-          ? `EuropePMC is rate-limiting this host, so wait ${describeWait(rateLimit.retryAfter)} and retry the search to include them`
-          : 'the EuropePMC abstract lookup failed, so retry the search to include them';
-        notices.push(
-          `Abstracts could not be retrieved for the ${n} ${n === 1 ? 'result' : 'results'} shown with EuropePMC metadata only — ${why}.`,
-        );
+    if (abstractFailures.length > 0) {
+      for (const { error } of abstractFailures) {
+        ctx.log.warning('EuropePMC abstract lookup failed', { error: String(error) });
       }
+      const n = abstractFailures.reduce((sum, failure) => sum + failure.records, 0);
+      const rateLimit = findRateLimit(abstractFailures.map((failure) => failure.error));
+      const why = rateLimit
+        ? `EuropePMC is rate-limiting this host, so wait ${describeWait(rateLimit.retryAfter)} and retry the search to include them`
+        : 'the EuropePMC abstract lookup failed, so retry the search to include them';
+      notices.push(
+        `Abstracts could not be retrieved for the ${n} ${n === 1 ? 'result' : 'results'} shown with EuropePMC metadata only — ${why}.`,
+      );
     }
 
     ctx.enrich.total(hitCount);
     ctx.enrich({ queryEcho, ...(nextCursorMark && { nextCursorMark }) });
-    if (input.limit > MAX_SEARCH_LIMIT && enriched.length >= MAX_SEARCH_LIMIT) {
+    // Keyed on raw rows, as nextCursorMark is: a full raw page has more past it
+    // even when rows without a DOI leave fewer than the cap shown.
+    if (clamped && rowCount >= MAX_SEARCH_LIMIT) {
       // truncated() writes the notice too, so it carries the composed string.
       ctx.enrich.truncated({
         shown: enriched.length,
@@ -681,7 +821,7 @@ export const biorxivSearchPreprintsTool = tool('biorxiv_search_preprints', {
 
     return {
       preprints: enriched,
-      partial_results: fallback.length > 0,
+      partial_results: failedEnrichment.length + notAttempted.length > 0,
     };
   },
 

@@ -367,12 +367,11 @@ describe('EuropePmcService', () => {
     expect(decoded).toContain('FIRST_PDATE:[2024-01-01 TO 9999-12-31]');
   });
 
-  it('caps pageSize at 100 even when limit exceeds 100', async () => {
+  it('caps pageSize at 400 even when limit exceeds 400', async () => {
     mockFetch.mockResolvedValue(makeResponse({ hitCount: 0, resultList: { result: [] } }));
     const ctx = createMockContext();
     await service.search({ query: 'test', limit: 999 }, startCallDeadline(), ctx);
-    const calledUrl = firstCalledUrl();
-    expect(calledUrl).toContain('pageSize=100');
+    expect(new URL(firstCalledUrl()).searchParams.get('pageSize')).toBe('400');
   });
 
   it('uses default pageSize of 10 when limit is omitted', async () => {
@@ -523,6 +522,67 @@ describe('EuropePmcService', () => {
     ])('adds no parentheses for %s', async (_label, options, expected) => {
       await service.search(options, startCallDeadline(), createMockContext());
       expect(sentQuery()).toBe(expected);
+    });
+
+    /**
+     * Spellings whose AUTH phrase stays as it was: the form EuropePMC indexes,
+     * given-name-first and full-given-name forms, dotted or joined initials, and
+     * the multiword or comma-bearing names whose given part is not initials.
+     */
+    it.each([
+      ['Doudna JA', 'Doudna JA'],
+      ['Jennifer Doudna', 'Jennifer Doudna'],
+      ['Doudna, Jennifer', 'Doudna Jennifer'],
+      ['Doudna, J. A.', 'Doudna JA'],
+      ['Doudna, J.A.', 'Doudna JA'],
+      ['Doudna, JA', 'Doudna JA'],
+      ['Doudna J. A.', 'Doudna JA'],
+      ['Bucher, G.', 'Bucher G'],
+      ['Bucher G', 'Bucher G'],
+      ['De Paepe AL', 'De Paepe AL'],
+      ['De Paepe, A. L.', 'De Paepe AL'],
+      ['Lasky-Su J. A.', 'Lasky-Su JA'],
+      ['O’Brien, K. R.', 'O’Brien KR'],
+      ['García-López, Á.', 'García-López Á'],
+      ['de la Cruz J.', 'de la Cruz J.'],
+      ['Doudna, Jennifer A.', 'Doudna, Jennifer A.'],
+      ['MGNet Investigators', 'MGNet Investigators'],
+      ['Genome Consortium, Europe', 'Genome Consortium, Europe'],
+      ['Research Group, Inc.', 'Research Group, Inc.'],
+      ['"Doudna, J. A."', 'Doudna JA'],
+    ])('keeps the AUTH phrase for %j as %j', async (author, expected) => {
+      await service.search({ author, server: 'biorxiv' }, startCallDeadline(), createMockContext());
+      expect(sentQuery()).toBe(`AUTH:"${expected}" AND PUBLISHER:bioRxiv`);
+    });
+
+    /**
+     * A one-letter given-name token is an initial whether or not it carries a
+     * dot. Each of these kept its comma or trailing dot inside the AUTH phrase,
+     * which matches nothing upstream.
+     */
+    it.each([
+      ['Bucher, G', 'Bucher G'],
+      ['di Floriano, J', 'di Floriano J'],
+      ['De Paepe, A L', 'De Paepe AL'],
+      ['Jegga, A. G', 'Jegga AG'],
+      ['Fernández Villalobos, N. V', 'Fernández Villalobos NV'],
+      ['O’Brien, K R', 'O’Brien KR'],
+      ['Nöthlings, U', 'Nöthlings U'],
+      ['Lasky-Su J A.', 'Lasky-Su JA'],
+      ['Schäfer A C.', 'Schäfer AC'],
+    ])('reads the undotted initial in %j as %j', async (author, expected) => {
+      await service.search({ author, server: 'biorxiv' }, startCallDeadline(), createMockContext());
+      expect(sentQuery()).toBe(`AUTH:"${expected}" AND PUBLISHER:bioRxiv`);
+    });
+
+    it('adds no AUTH clause for an author of only double quotes beside a query', async () => {
+      const result = await service.search(
+        { query: 'crispr', author: '""', server: 'biorxiv' },
+        startCallDeadline(),
+        createMockContext(),
+      );
+      expect(sentQuery()).toBe('(crispr) AND PUBLISHER:bioRxiv');
+      expect(result).not.toHaveProperty('author');
     });
   });
 
@@ -767,17 +827,57 @@ describe('EuropePmcService', () => {
       return { version: '6.9', hitCount: records.length, resultList: { result: records } };
     }
 
+    type SentCall = [string, number, unknown, RequestInit];
+    /** The search parameters the first request sent: its form body when it has one, else its URL query. */
+    function sentParams(): URLSearchParams {
+      const [url, , , options] = mockFetch.mock.calls[0] as SentCall;
+      return typeof options.body === 'string'
+        ? new URLSearchParams(options.body)
+        : new URL(url).searchParams;
+    }
+
     it('sends one core query keyed by the DOIs, preprints only, with a page sized to them', async () => {
       mockFetch.mockResolvedValue(makeResponse(coreBody([])));
       const ctx = createMockContext();
       await service.getAbstracts([A, B], startCallDeadline(), ctx);
 
       expect(mockFetch).toHaveBeenCalledTimes(1);
-      const params = new URL(firstCalledUrl()).searchParams;
+      const params = sentParams();
       expect(params.get('resultType')).toBe('core');
       expect(params.get('query')).toBe(`(DOI:"${A}" OR DOI:"${B}") AND SRC:PPR`);
       expect(params.get('pageSize')).toBe('2');
       expect(params.get('format')).toBe('json');
+    });
+
+    it('posts 400 DOIs in one form body to searchPOST, leaving the URL bounded', async () => {
+      // A GET carrying this query draws HTTP 414 from EuropePMC.
+      const many = Array.from({ length: 400 }, (_, i) => `10.1101/2024.01.15.${600000 + i}`);
+      mockFetch.mockResolvedValue(makeResponse(coreBody([])));
+      await service.getAbstracts(many, startCallDeadline(), createMockContext());
+
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      const [url, , , options] = mockFetch.mock.calls[0] as SentCall;
+      expect(url).toBe('https://www.ebi.ac.uk/europepmc/webservices/rest/searchPOST');
+      expect(options.method).toBe('POST');
+      expect(new Headers(options.headers).get('Content-Type')).toBe(
+        'application/x-www-form-urlencoded',
+      );
+      const params = sentParams();
+      expect([...(params.get('query') ?? '').matchAll(/DOI:"([^"]+)"/g)].map((m) => m[1])).toEqual(
+        many,
+      );
+      expect(params.get('pageSize')).toBe('400');
+      expect(params.get('resultType')).toBe('core');
+    });
+
+    it('sends synonym expansion off and the polite User-Agent', async () => {
+      mockFetch.mockResolvedValue(makeResponse(coreBody([])));
+      await service.getAbstracts([A], startCallDeadline(), createMockContext());
+      expect(sentParams().get('synonym')).toBe('FALSE');
+      const [, , , options] = mockFetch.mock.calls[0] as SentCall;
+      expect(new Headers(options.headers).get('User-Agent')).toMatch(
+        /^biorxiv-mcp-server\/\S+ \(mailto:test@example\.com\)$/,
+      );
     });
 
     it('deduplicates DOIs case-insensitively and strips quotes that would end the phrase', async () => {
@@ -785,7 +885,7 @@ describe('EuropePmcService', () => {
       const ctx = createMockContext();
       await service.getAbstracts([A, A.toUpperCase(), '10.5555/odd"doi'], startCallDeadline(), ctx);
 
-      const params = new URL(firstCalledUrl()).searchParams;
+      const params = sentParams();
       expect(params.get('query')).toBe(`(DOI:"${A}" OR DOI:"10.5555/odddoi") AND SRC:PPR`);
       expect(params.get('pageSize')).toBe('2');
     });

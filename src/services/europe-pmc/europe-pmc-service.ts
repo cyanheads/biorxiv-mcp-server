@@ -4,7 +4,7 @@
  * biorxiv_search_preprints for bioRxiv/medRxiv enrichment, and looks up
  * abstracts for records that fall back to EuropePMC metadata: the ranked search
  * uses the `lite` result type, which never carries `abstractText`, so abstracts
- * come from one DOI-keyed `core` query instead. All requests
+ * come from one DOI-keyed `core` query instead, posted to `searchPOST`. All requests
  * include a polite User-Agent and are retried with exponential backoff inside
  * the calling tool's deadline, which bounds every attempt and backoff.
  * Detects HTML error pages, retries an HTTP 200 body that carries no result
@@ -37,6 +37,7 @@ import {
   retryWithinBudget,
   SERVER_VERSION,
 } from '@/services/shared.js';
+import { normalizeAuthor } from './normalize-author.js';
 import {
   DEFAULT_SEARCH_LIMIT,
   type EuropePmcResult,
@@ -167,33 +168,6 @@ function rethrowClassified(err: unknown): never {
   );
 }
 
-const punctuatedInitials = /^(?:\p{L}\.)+\p{L}?$/u;
-const fullGivenName = /^\p{L}[\p{L}\p{M}'’\u2010-\u2011-]+$/u;
-// The comma-and-dotted-initials form can delimit any surname. Other multiword
-// forms can be a group or include a full given name, so leave them intact.
-const singleSurname = /^\p{L}[\p{L}\p{M}.'’\u2010-\u2011-]*$/u;
-
-/** Normalize citation punctuation only in the given-name part of the AUTH phrase. */
-function normalizeAuthor(input: string): string {
-  // Embedded quotes would close the AUTH phrase.
-  const author = input.replace(/"/g, '').trim();
-  const comma = author.indexOf(',');
-  const separator = comma >= 0 ? comma : author.endsWith('.') ? author.search(/\s/u) : -1;
-  if (separator <= 0) return author;
-
-  const surname = author.slice(0, separator).trimEnd();
-  const givenNames = author.slice(separator + 1).trim();
-  const tokens = givenNames.split(/\s+/u);
-  const simpleSurname = singleSurname.test(surname);
-  if ((comma > 0 || simpleSurname) && tokens.every((token) => punctuatedInitials.test(token))) {
-    return `${surname} ${givenNames.replace(/[.\s]/gu, '')}`;
-  }
-  if (comma > 0 && simpleSurname && tokens.every((token) => fullGivenName.test(token))) {
-    return `${surname} ${givenNames}`;
-  }
-  return author;
-}
-
 export interface SearchOptions {
   /** Optional author filter, normalized from citation form before building the AUTH clause. */
   author?: string | undefined;
@@ -203,7 +177,7 @@ export interface SearchOptions {
   dateFrom?: string | undefined;
   /** Optional date filter — format YYYY-MM-DD */
   dateTo?: string | undefined;
-  /** Maximum number of results to return (capped at 100) */
+  /** Maximum number of results to return (capped at `MAX_SEARCH_LIMIT`, 400) */
   limit?: number | undefined;
   /**
    * EuropePMC query syntax, trimmed and parenthesized before the author, date,
@@ -408,10 +382,13 @@ export class EuropePmcService {
    * Fetch the abstracts of preprints by DOI in one `resultType=core` query — the
    * only EuropePMC result type that carries `abstractText`. The query is keyed
    * by the given DOIs (`DOI:"…" OR …`, preprints only) and one page is sized to
-   * hold them, so the response is bounded by the input. Returns normalized
-   * abstracts keyed by lowercase DOI; a DOI EuropePMC holds no abstract for is
-   * absent from the map. Throws on failure — classified like `search`, with an
-   * HTTP 429 as a retryable `rate_limited` error carrying `Retry-After`.
+   * hold them, so the response is bounded by the input. It is posted as a form
+   * body to `searchPOST`, which takes the parameters `search` takes in its URL:
+   * a GET keyed by a full 400-row page is refused with HTTP 414. Returns
+   * normalized abstracts keyed by lowercase DOI; a DOI EuropePMC holds no
+   * abstract for is absent from the map. Throws on failure — classified like
+   * `search`, with an HTTP 429 as a retryable `rate_limited` error carrying
+   * `Retry-After`.
    */
   async getAbstracts(
     dois: readonly string[],
@@ -421,21 +398,26 @@ export class EuropePmcService {
     const unique = [...new Set(dois.map((doi) => doi.toLowerCase()))];
     // Quotes are stripped so a stray one cannot end the DOI phrase early.
     const clause = unique.map((doi) => `DOI:"${doi.replace(/"/g, '')}"`).join(' OR ');
-    const params = new URLSearchParams({
+    const body = new URLSearchParams({
       query: `(${clause}) AND SRC:PPR`,
       resultType: 'core',
       synonym: 'FALSE',
       pageSize: String(unique.length),
       format: 'json',
-    });
-    const url = `${this.baseUrl}/search?${params.toString()}`;
+    }).toString();
+    const url = `${this.baseUrl}/searchPOST`;
 
     try {
       return await retryWithinBudget(
         async ({ signal, remainingMs }) => {
           const response = await fetchWithTimeout(url, Math.min(20_000, remainingMs), ctx, {
+            method: 'POST',
+            body,
             signal,
-            headers: { 'User-Agent': this.userAgent },
+            headers: {
+              'Content-Type': 'application/x-www-form-urlencoded',
+              'User-Agent': this.userAgent,
+            },
             expectedStatuses: EXPECTED_STATUSES,
           });
           const text = await response.text();

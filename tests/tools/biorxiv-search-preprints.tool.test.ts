@@ -9,9 +9,11 @@ import {
   createFetchMock,
   createMockContext,
   getEnrichment,
+  type MockContextLogger,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { resetServerConfig } from '@/config/server-config.js';
 import { biorxivSearchPreprintsTool } from '@/mcp-server/tools/definitions/biorxiv-search-preprints.tool.js';
 import type { PreprintRevision } from '@/services/biorxiv/types.js';
 import type { EuropePmcResult, EuropePmcSearchResult } from '@/services/europe-pmc/types.js';
@@ -238,6 +240,157 @@ describe('biorxivSearchPreprintsTool', () => {
     expect(() => biorxivSearchPreprintsTool.input.parse({ author: '   ' })).toThrow();
   });
 
+  it.each([
+    ['neither query nor author', {}],
+    ['a whitespace-only author', { author: '   ' }],
+  ])('refuses %s with the query-or-author message on both surfaces', async (_label, input) => {
+    const message = 'Provide at least one of query or author (with non-whitespace content).';
+    mockEpmcSearch.mockClear();
+    const result = await runToolContract(biorxivSearchPreprintsTool, input as never, {
+      context: { errors: biorxivSearchPreprintsTool.errors },
+    });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toEqual({
+      error: {
+        code: JsonRpcErrorCode.InvalidParams,
+        message: `Input validation error: Invalid arguments for tool biorxiv_search_preprints: ${message}`,
+        data: {
+          issues: [{ code: 'custom', path: [], message }],
+          reason: 'invalid_arguments',
+          recovery: { hint: message },
+        },
+      },
+    });
+    expect(result.content).toEqual([
+      {
+        type: 'text',
+        text: `Error: Input validation error: Invalid arguments for tool biorxiv_search_preprints: ${message}\n\n(reason invalid_arguments)`,
+      },
+    ]);
+    expect(mockEpmcSearch).not.toHaveBeenCalled();
+  });
+
+  it.each(['""', '" "', ' """ '])(
+    'refuses the quotes-only author %j with no query, before any request',
+    async (author) => {
+      const message =
+        'author holds nothing besides double quotes, which are stripped from the AUTH: phrase, so it names no author. Provide an author name, or a query to search without one.';
+      mockEpmcSearch.mockClear();
+      const result = await runToolContract(biorxivSearchPreprintsTool, { author } as never, {
+        context: { errors: biorxivSearchPreprintsTool.errors },
+      });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toEqual({
+        error: {
+          code: JsonRpcErrorCode.InvalidParams,
+          message: `Input validation error: Invalid arguments for tool biorxiv_search_preprints: ${message}`,
+          data: {
+            issues: [{ code: 'custom', path: [], message }],
+            reason: 'invalid_arguments',
+            recovery: { hint: message },
+          },
+        },
+      });
+      expect(result.content).toEqual([
+        {
+          type: 'text',
+          text: `Error: Input validation error: Invalid arguments for tool biorxiv_search_preprints: ${message}\n\n(reason invalid_arguments)`,
+        },
+      ]);
+      expect(mockEpmcSearch).not.toHaveBeenCalled();
+    },
+  );
+
+  describe('a quotes-only author beside a query', () => {
+    const ignored =
+      'Ignored author "": it holds nothing besides double quotes, which are stripped from the AUTH: phrase, so these results match the query alone.';
+
+    it.each([
+      ['results', epmcSearchResult(1, [EPMC_RESULT]), ignored],
+      [
+        'no match',
+        epmcSearchResult(0, []),
+        `${ignored} No preprints matched "CRISPR". Try broader search terms or a wider date range.`,
+      ],
+      [
+        'rows without a DOI',
+        { hitCount: 3, results: [], rowCount: 3 },
+        `${ignored} EuropePMC returned 3 rows on this page without a DOI; they are not shown.`,
+      ],
+    ])('runs the query and names the ignored author (%s)', async (_label, page, notice) => {
+      mockEpmcSearch.mockResolvedValue(page);
+      const result = await runToolContract(
+        biorxivSearchPreprintsTool,
+        { query: 'CRISPR', author: '""' } as never,
+        { context: { errors: biorxivSearchPreprintsTool.errors } },
+      );
+      expect(result.isError).toBeFalsy();
+      const structured = result.structuredContent as { notice?: string; queryEcho: object };
+      expect(structured.notice).toBe(notice);
+      expect(structured.queryEcho).toEqual({ query: 'CRISPR', server: 'both', limit: 10 });
+      const text = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+      expect(text).toContain(`> ${notice}`);
+    });
+  });
+
+  describe('rows EuropePMC returned without a DOI', () => {
+    async function search(args: Record<string, unknown>) {
+      const result = await runToolContract(
+        biorxivSearchPreprintsTool,
+        { query: 'CRISPR', ...args } as never,
+        { context: { errors: biorxivSearchPreprintsTool.errors } },
+      );
+      const structured = result.structuredContent as Record<string, unknown> & {
+        notice?: string;
+      };
+      const text = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+      return { result, structured, text };
+    }
+
+    it('joins the limit-cap sentence on a page where every row lacked one', async () => {
+      mockEpmcSearch.mockResolvedValue({ hitCount: 500, results: [], rowCount: 3 });
+      const { structured, text } = await search({ limit: 450 });
+      const notice =
+        'EuropePMC returned 3 rows on this page without a DOI; they are not shown. A limit of 450 is above the 400-result cap per call, so this page holds up to 400 results.';
+      expect(structured).toMatchObject({ preprints: [], totalCount: 500, notice });
+      expect(text).toContain(`> ${notice}`);
+    });
+
+    it('joins the abstract-lookup failure on a mixed page', async () => {
+      mockEpmcSearch.mockResolvedValue({ hitCount: 2, results: [EPMC_RESULT], rowCount: 2 });
+      mockGetDetails.mockResolvedValue([]);
+      mockGetAbstracts.mockRejectedValue(new Error('abstract lookup down'));
+      const { structured, text } = await search({});
+      const notice =
+        'EuropePMC returned 1 row on this page without a DOI; it is not shown. Abstracts could not be retrieved for the 1 result shown with EuropePMC metadata only — the EuropePMC abstract lookup failed, so retry the search to include them.';
+      expect(structured).toMatchObject({ partial_results: true, totalCount: 2, notice });
+      expect(text).toContain(`> ${notice}`);
+    });
+
+    it('adds no text to a page where every row had one', async () => {
+      mockEpmcSearch.mockResolvedValue(epmcSearchResult(2, [EPMC_RESULT]));
+      mockGetDetails.mockResolvedValue([REVISION]);
+      const { structured, text } = await search({});
+      expect(structured).not.toHaveProperty('notice');
+      expect(text).not.toContain('without a DOI');
+    });
+  });
+
+  it('reads a whitespace-only author beside a query as unset, with no notice', async () => {
+    mockEpmcSearch.mockClear();
+    const result = await runToolContract(
+      biorxivSearchPreprintsTool,
+      { query: 'CRISPR', author: '   ' } as never,
+      { context: { errors: biorxivSearchPreprintsTool.errors } },
+    );
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).not.toHaveProperty('notice');
+    expect(result.structuredContent).toMatchObject({ queryEcho: { query: 'CRISPR' } });
+    expect((result.structuredContent as { queryEcho: object }).queryEcho).not.toHaveProperty(
+      'author',
+    );
+  });
+
   // ── Input validation ────────────────────────────────────────────────────────
 
   it('rejects empty query at schema parse time', () => {
@@ -394,14 +547,13 @@ describe('biorxivSearchPreprintsTool', () => {
     expect(() => biorxivSearchPreprintsTool.input.parse({ query: 'test', limit: 0 })).toThrow();
   });
 
-  it('rejects limit above the 1000 ceiling at schema parse time', () => {
-    expect(() => biorxivSearchPreprintsTool.input.parse({ query: 'test', limit: 1001 })).toThrow();
-    expect(biorxivSearchPreprintsTool.input.parse({ query: 'test', limit: 1000 }).limit).toBe(1000);
+  it('parses a limit above the 400 cap as sent while clamping, for the handler to serve as 400', () => {
+    expect(biorxivSearchPreprintsTool.input.parse({ query: 'test', limit: 5000 }).limit).toBe(5000);
   });
 
-  // ── limit above the per-call cap ────────────────────────────────────────────
+  // ── limit: the 400-result cap and the 100-result enrichment bound ──────────
 
-  describe('limit above 100', () => {
+  describe('limit and the per-call bounds', () => {
     const NEXT = 'AoIIP+4XBX0oNTc1MTIz';
     /** `n` ranked EuropePMC hits, each enriched from bioRxiv unless `details` says otherwise. */
     const hits = (n: number) =>
@@ -409,6 +561,23 @@ describe('biorxivSearchPreprintsTool', () => {
         ...EPMC_RESULT,
         doi: `10.1101/2024.01.15.${600000 + i}`,
       }));
+    /** The DOIs of hits `from` (inclusive) to `to` (exclusive), in rank order. */
+    const dois = (from: number, to: number) =>
+      hits(to)
+        .slice(from)
+        .map((h) => h.doi);
+    /** The abstract the EuropePMC core lookup holds for `doi`. */
+    const coreAbstract = (doi: string) => `EuropePMC abstract of ${doi}.`;
+    const NOT_ATTEMPTED_300 =
+      'Results 101–400 were not enriched from bioRxiv/medRxiv — one call enriches only its first 100 ranked results — so they show EuropePMC metadata with enrichment_error "not_attempted". To have every result enriched, repeat this search with limit 100 or less and follow each page\'s nextCursorMark; for a few of them, pass their DOIs to biorxiv_get_preprint (up to 10 per call).';
+
+    /** The `limit` property as tools/list advertises it. */
+    function advertisedLimit(): Record<string, unknown> {
+      const schema = z.toJSONSchema(biorxivSearchPreprintsTool.input, {
+        io: 'input',
+      }) as unknown as { properties: { limit: Record<string, unknown> } };
+      return schema.properties.limit;
+    }
 
     async function call(args: Record<string, unknown>) {
       const result = await runToolContract(
@@ -433,40 +602,131 @@ describe('biorxivSearchPreprintsTool', () => {
       mockEpmcSearch.mockReset();
       mockGetDetails.mockReset();
       mockGetDetails.mockImplementation((doi: string) => Promise.resolve([{ ...REVISION, doi }]));
+      mockGetAbstracts.mockImplementation((requested: string[]) =>
+        Promise.resolve(new Map(requested.map((doi) => [doi.toLowerCase(), coreAbstract(doi)]))),
+      );
     });
 
-    it.each([101, 1000])(
-      'limit %i requests 100 from EuropePMC, enriches 100, and discloses the cap on both surfaces',
+    it('limit 101 returns 101 results: 100 enriched, the 101st not_attempted with its EuropePMC metadata and abstract', async () => {
+      mockEpmcSearch.mockResolvedValue(epmcSearchResult(714, hits(101), NEXT));
+      const { result, structured, text } = await call({ limit: 101 });
+
+      expect(result.isError).toBeFalsy();
+      expect(mockEpmcSearch).toHaveBeenCalledWith(
+        expect.objectContaining({ limit: 101 }),
+        expect.any(Number),
+        expect.anything(),
+      );
+      // No more /details lookups than a 100-result page sends.
+      expect(mockGetDetails.mock.calls.map((c) => c[0])).toEqual(dois(0, 100));
+      expect(structured.preprints.map((p) => p.doi)).toEqual(dois(0, 101));
+      expect(structured.preprints.slice(0, 100).filter((p) => p.enriched !== true)).toEqual([]);
+      const last = hits(101)[100] as EuropePmcResult;
+      expect(structured.preprints[100]).toEqual({
+        doi: last.doi,
+        title: last.title,
+        authors: last.authors,
+        date: last.publishedDate,
+        abstract: coreAbstract(last.doi),
+        enriched: false,
+        enrichment_error: 'not_attempted',
+      });
+      // Only the record that fell back is looked up for an abstract.
+      expect(mockGetAbstracts.mock.calls.map((c) => c[0])).toEqual([[last.doi]]);
+      const notice =
+        'Result 101 was not enriched from bioRxiv/medRxiv — one call enriches only its first 100 ranked results — so it shows EuropePMC metadata with enrichment_error "not_attempted". Pass its DOI to biorxiv_get_preprint for the full record, or repeat this search with limit 100 or less and follow each page\'s nextCursorMark to have every result enriched.';
+      expect(structured).toMatchObject({ notice, partial_results: true, nextCursorMark: NEXT });
+      for (const key of ['truncated', 'shown', 'cap']) {
+        expect(structured).not.toHaveProperty(key);
+      }
+      expect(structured.queryEcho.limit).toBe(101);
+      expect(text).toContain(`> ${notice}`);
+      expect(text).toContain('**101 results**');
+      expect(text).toContain(`### ${last.title}\n**DOI:** ${last.doi}\n`);
+      expect(text).toContain(
+        `**Abstract:** ${coreAbstract(last.doi)}\n\n*Not enriched — one call enriches only its first 100 ranked results; EuropePMC metadata shown. biorxiv_get_preprint returns the full record.*\n*Enriched: no (EuropePMC fallback) · enrichment_error: not_attempted*`,
+      );
+    });
+
+    it.each([401, 1000])(
+      'limit %i is served as 400: 100 enriched, 300 not_attempted, and the cap disclosed on both surfaces',
       async (limit) => {
-        mockEpmcSearch.mockResolvedValue(epmcSearchResult(5000, hits(100), NEXT));
+        mockEpmcSearch.mockResolvedValue(epmcSearchResult(5000, hits(400), NEXT));
         const { result, structured, text } = await call({ limit });
 
         expect(result.isError).toBeFalsy();
         expect(mockEpmcSearch).toHaveBeenCalledWith(
-          expect.objectContaining({ limit: 100 }),
+          expect.objectContaining({ limit: 400 }),
           expect.any(Number),
           expect.anything(),
         );
-        expect(mockGetDetails).toHaveBeenCalledTimes(100);
-        expect(structured.preprints.map((p) => p.doi)).toEqual(hits(100).map((h) => h.doi));
-        const notice = `A limit of ${limit} is above the 100-result cap per call, so this page holds up to 100 results — pass nextCursorMark as cursor_mark to continue the ranked list.`;
+        expect(mockGetDetails.mock.calls.map((c) => c[0])).toEqual(dois(0, 100));
+        expect(structured.preprints.map((p) => p.doi)).toEqual(dois(0, 400));
+        expect(structured.preprints.filter((p) => p.enriched).map((p) => p.doi)).toEqual(
+          dois(0, 100),
+        );
+        expect(
+          structured.preprints
+            .slice(100)
+            .filter(
+              (p) =>
+                p.enrichment_error !== 'not_attempted' ||
+                p.abstract !== coreAbstract(p.doi as string),
+            ),
+        ).toEqual([]);
+        // One abstract lookup covering every record past the enrichment bound.
+        expect(mockGetAbstracts.mock.calls.map((c) => c[0])).toEqual([dois(100, 400)]);
+        const notice = `A limit of ${limit} is above the 400-result cap per call, so this page holds up to 400 results — pass nextCursorMark as cursor_mark to continue the ranked list. ${NOT_ATTEMPTED_300}`;
         expect(structured).toMatchObject({
           truncated: true,
-          shown: 100,
-          cap: 100,
+          shown: 400,
+          cap: 400,
           notice,
           nextCursorMark: NEXT,
           totalCount: 5000,
         });
         // The echo is what was sent to EuropePMC; the notice carries the request.
-        expect(structured.queryEcho.limit).toBe(100);
+        expect(structured.queryEcho.limit).toBe(400);
         expect(text).toContain(notice);
-        expect(text).toContain('**100 results**');
-        // Whole lines: "limit=1000" and "**cap:** 1000" still contain "limit=100" and "**cap:** 100".
-        expect(text).toContain('\nQuery: crispr · server=biorxiv · limit=100\n');
-        expect(text).toContain('**truncated:** true\n**shown:** 100\n**cap:** 100\n');
+        expect(text).toContain('**400 results**');
+        // Whole lines: "limit=4000" and "**cap:** 4000" would still contain "limit=400" and "**cap:** 400".
+        expect(text).toContain('\nQuery: crispr · server=biorxiv · limit=400\n');
+        expect(text).toContain('**truncated:** true\n**shown:** 400\n**cap:** 400\n');
       },
     );
+
+    it('logs one Clamped limit line for a limit above 400, and none for 400', async () => {
+      mockEpmcSearch.mockResolvedValue(epmcSearchResult(5000, hits(400), NEXT));
+      const clampLines = async (limit: number) => {
+        const ctx = createMockContext({ errors: biorxivSearchPreprintsTool.errors });
+        const input = biorxivSearchPreprintsTool.input.parse({
+          query: 'crispr',
+          server: 'biorxiv',
+          limit,
+        });
+        await biorxivSearchPreprintsTool.handler(input, ctx);
+        return (ctx.log as MockContextLogger).calls
+          .filter((c) => c.msg === 'Clamped limit')
+          .map((c) => c.data);
+      };
+      expect(await clampLines(1000)).toEqual([
+        { tool: 'biorxiv_search_preprints', input: 'limit', requested: 1000, applied: 400 },
+      ]);
+      expect(await clampLines(400)).toEqual([]);
+    });
+
+    it('limit 400 serves 400 with the enrichment notice alone: no cap sentence or truncation', async () => {
+      mockEpmcSearch.mockResolvedValue(epmcSearchResult(5000, hits(400), NEXT));
+      const { structured, text } = await call({ limit: 400 });
+      expect(structured.preprints).toHaveLength(400);
+      expect(mockGetDetails).toHaveBeenCalledTimes(100);
+      expect(structured.notice).toBe(NOT_ATTEMPTED_300);
+      expect(structured.queryEcho.limit).toBe(400);
+      for (const key of ['truncated', 'shown', 'cap']) {
+        expect(structured).not.toHaveProperty(key);
+      }
+      expect(text).not.toContain('cap per call');
+    });
 
     it.each([100, 25])(
       'limit %i leaves the output unchanged: no cap notice or truncation',
@@ -490,40 +750,105 @@ describe('biorxivSearchPreprintsTool', () => {
 
     it('names the cap without claiming truncation when the clamped page came back short', async () => {
       mockEpmcSearch.mockResolvedValue(epmcSearchResult(40, hits(40)));
-      const { structured } = await call({ limit: 250 });
+      const { structured } = await call({ limit: 900 });
       expect(structured.preprints).toHaveLength(40);
       expect(structured.notice).toBe(
-        'A limit of 250 is above the 100-result cap per call, so this page holds up to 100 results.',
+        'A limit of 900 is above the 400-result cap per call, so this page holds up to 400 results.',
       );
       expect(structured).not.toHaveProperty('truncated');
       expect(structured).not.toHaveProperty('nextCursorMark');
     });
 
-    it('bounds the abstract lookup at 100 DOIs and composes its failure after the cap sentence', async () => {
-      mockEpmcSearch.mockResolvedValue(epmcSearchResult(5000, hits(100), NEXT));
+    it('looks up the results past 100 and the failed enrichments separately, on the call deadline, and counts both failures last', async () => {
+      mockEpmcSearch.mockResolvedValue(epmcSearchResult(5000, hits(400), NEXT));
       mockGetDetails.mockResolvedValue([]);
       mockGetAbstracts.mockRejectedValue(new Error('Fetch failed for EuropePMC. Status: 503'));
-      const { structured } = await call({ limit: 1000 });
-      expect(mockGetAbstracts).toHaveBeenCalledTimes(1);
-      expect(mockGetAbstracts.mock.calls[0]?.[0]).toEqual(hits(100).map((h) => h.doi));
-      expect(structured.notice).toBe(
-        'A limit of 1000 is above the 100-result cap per call, so this page holds up to 100 results — pass nextCursorMark as cursor_mark to continue the ranked list. Abstracts could not be retrieved for the 100 results shown with EuropePMC metadata only — the EuropePMC abstract lookup failed, so retry the search to include them.',
+      const { structured, text } = await call({ limit: 1000 });
+      expect(mockGetDetails).toHaveBeenCalledTimes(100);
+      // The 100 lookups that found nothing and the 300 never attempted, in rank order.
+      expect(structured.preprints.map((p) => p.enrichment_error)).toEqual([
+        ...Array(100).fill('not_found'),
+        ...Array(300).fill('not_attempted'),
+      ]);
+      // The 300 never enriched first, started beside enrichment; then the 100 it found nothing for.
+      expect(mockGetAbstracts.mock.calls.map((c) => c[0])).toEqual([dois(100, 400), dois(0, 100)]);
+      // Both on the deadline the search started, never a fresh one.
+      const deadline = mockEpmcSearch.mock.calls[0]?.[1];
+      expect(typeof deadline).toBe('number');
+      expect(mockGetAbstracts.mock.calls.map((c) => c[1])).toEqual([deadline, deadline]);
+      const notice = `A limit of 1000 is above the 400-result cap per call, so this page holds up to 400 results — pass nextCursorMark as cursor_mark to continue the ranked list. ${NOT_ATTEMPTED_300} Abstracts could not be retrieved for the 400 results shown with EuropePMC metadata only — the EuropePMC abstract lookup failed, so retry the search to include them.`;
+      expect(structured.notice).toBe(notice);
+      expect(text).toContain(notice);
+      expect(structured).toMatchObject({ truncated: true, shown: 400, cap: 400 });
+    });
+
+    describe('one of the two abstract lookups failing', () => {
+      /** Ranks 3 and 7, inside the first 100: api.biorxiv.org holds neither. */
+      const UNHELD = [3, 7].map((rank) => dois(rank, rank + 1)[0] as string);
+      const PAST_100 = dois(100, 101)[0] as string;
+
+      it.each<[string, (requested: string[]) => boolean, string[], string[], string]>([
+        [
+          'the lookup for failed enrichments',
+          (requested) => requested.includes(UNHELD[0] as string),
+          [PAST_100],
+          UNHELD,
+          'Abstracts could not be retrieved for the 2 results shown',
+        ],
+        [
+          'the lookup for the results past 100',
+          (requested) => requested.includes(PAST_100),
+          UNHELD,
+          [PAST_100],
+          'Abstracts could not be retrieved for the 1 result shown',
+        ],
+      ])(
+        'when %s fails, the notice counts only the records it covered, on both surfaces',
+        async (_label, fails, kept, lost, sentence) => {
+          mockEpmcSearch.mockResolvedValue(epmcSearchResult(714, hits(101), NEXT));
+          mockGetDetails.mockImplementation((doi: string) =>
+            Promise.resolve(UNHELD.includes(doi) ? [] : [{ ...REVISION, doi }]),
+          );
+          mockGetAbstracts.mockImplementation((requested: string[]) =>
+            fails(requested)
+              ? Promise.reject(new Error('Fetch failed for EuropePMC. Status: 503'))
+              : Promise.resolve(
+                  new Map(requested.map((doi) => [doi.toLowerCase(), coreAbstract(doi)])),
+                ),
+          );
+          const { result, structured, text } = await call({ limit: 101 });
+
+          expect(result.isError).toBeFalsy();
+          expect(mockGetAbstracts.mock.calls.map((c) => c[0])).toEqual([[PAST_100], UNHELD]);
+          const byDoi = (doi: string) => structured.preprints.find((p) => p.doi === doi) ?? {};
+          for (const doi of kept) {
+            expect(byDoi(doi).abstract).toBe(coreAbstract(doi));
+            expect(text).toContain(`**Abstract:** ${coreAbstract(doi)}`);
+          }
+          for (const doi of lost) {
+            expect(byDoi(doi)).not.toHaveProperty('abstract');
+            expect(text).not.toContain(`**Abstract:** ${coreAbstract(doi)}`);
+          }
+          expect(structured.notice).toContain(
+            `${sentence} with EuropePMC metadata only — the EuropePMC abstract lookup failed, so retry the search to include them.`,
+          );
+          expect(text).toContain(sentence);
+        },
       );
-      expect(structured).toMatchObject({ truncated: true, shown: 100, cap: 100 });
     });
 
     it('keeps the empty-result notice on a clamped search that matched nothing', async () => {
       mockEpmcSearch.mockResolvedValue(epmcSearchResult(0, []));
-      const { structured } = await call({ limit: 500 });
+      const { structured } = await call({ limit: 5000 });
       expect(structured.notice).toBe(
         'No preprints matched "crispr". Try broader search terms or a wider date range.',
       );
-      expect(structured.queryEcho.limit).toBe(100);
+      expect(structured.queryEcho.limit).toBe(400);
       expect(structured).not.toHaveProperty('truncated');
     });
 
-    it.each([0, 1001])(
-      'rejects limit %i as -32602 naming the field, before any upstream call',
+    it.each([0, -1, 2.5])(
+      'rejects limit %j as -32602 naming the field, before any upstream call',
       async (limit) => {
         const { result } = await call({ limit });
         const error = (result.structuredContent as { error: { code: number; message: string } })
@@ -533,6 +858,51 @@ describe('biorxivSearchPreprintsTool', () => {
         expect(mockEpmcSearch).not.toHaveBeenCalled();
       },
     );
+
+    it('advertises limit with its default and minimum but no maximum while clamping (the default)', () => {
+      const limit = advertisedLimit();
+      expect(limit).toMatchObject({ type: 'integer', minimum: 1, default: 10 });
+      expect(limit).not.toHaveProperty('maximum');
+      expect(limit.description).toContain('a larger value is served as 400');
+    });
+
+    describe('with BIORXIV_CLAMP_LIMITS=false', () => {
+      const saved = process.env.BIORXIV_CLAMP_LIMITS;
+      beforeEach(() => {
+        process.env.BIORXIV_CLAMP_LIMITS = 'false';
+        resetServerConfig();
+      });
+      afterEach(() => {
+        if (saved === undefined) delete process.env.BIORXIV_CLAMP_LIMITS;
+        else process.env.BIORXIV_CLAMP_LIMITS = saved;
+        resetServerConfig();
+      });
+
+      it('advertises maximum 400 and rejects 401 as -32602 naming the field, before any upstream call', async () => {
+        expect(advertisedLimit()).toMatchObject({
+          type: 'integer',
+          minimum: 1,
+          maximum: 400,
+          default: 10,
+        });
+        expect(advertisedLimit().description).toContain('At most 400 per call.');
+        const { result } = await call({ limit: 401 });
+        const error = (result.structuredContent as { error: { code: number; message: string } })
+          .error;
+        expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+        expect(error.message).toContain('limit');
+        expect(mockEpmcSearch).not.toHaveBeenCalled();
+      });
+
+      it('serves limit 400, the cap, with no cap sentence', async () => {
+        mockEpmcSearch.mockResolvedValue(epmcSearchResult(5000, hits(400), NEXT));
+        const { result, structured } = await call({ limit: 400 });
+        expect(result.isError).toBeFalsy();
+        expect(structured.preprints).toHaveLength(400);
+        expect(structured.notice).toBe(NOT_ATTEMPTED_300);
+        expect(structured).not.toHaveProperty('truncated');
+      });
+    });
   });
 
   // ── Cancellation ────────────────────────────────────────────────────────────
@@ -610,6 +980,37 @@ describe('biorxivSearchPreprintsTool', () => {
       );
     });
 
+    it('rethrows a cancellation that reaches the abstract lookup for the results past 100', async () => {
+      const cancelled = new Error('cancelled by caller');
+      const many = Array.from({ length: 101 }, (_, i) => ({
+        ...EPMC_RESULT,
+        doi: `10.1101/2024.03.01.${700000 + i}`,
+      }));
+      mockEpmcSearch.mockResolvedValue(epmcSearchResult(101, many));
+      mockGetDetails.mockImplementation((doi: string) => Promise.resolve([{ ...REVISION, doi }]));
+      const controller = new AbortController();
+      mockGetAbstracts.mockImplementation(() => {
+        controller.abort(cancelled);
+        return Promise.reject(new Error('aborted'));
+      });
+
+      const err = await rejection(
+        biorxivSearchPreprintsTool.handler(
+          biorxivSearchPreprintsTool.input.parse({
+            query: 'crispr',
+            server: 'biorxiv',
+            limit: 101,
+          }),
+          createMockContext({
+            errors: biorxivSearchPreprintsTool.errors,
+            signal: controller.signal,
+          }),
+        ),
+      );
+      expect(err).toBe(cancelled);
+      expect(mockGetAbstracts.mock.calls.map((c) => c[0])).toEqual([[many[100]?.doi]]);
+    });
+
     // The call deadline stops a leg through withRetry's own signal, never ctx.signal.
     it('still degrades a leg that fails, deadline included, while the signal is live', async () => {
       const deadline = new McpError(JsonRpcErrorCode.Timeout, 'timed out on the caller signal', {
@@ -654,7 +1055,7 @@ describe('biorxivSearchPreprintsTool', () => {
     const input = biorxivSearchPreprintsTool.input.parse({ query: 'CRISPR' });
     await expect(biorxivSearchPreprintsTool.handler(input, ctx)).rejects.toMatchObject({
       code: JsonRpcErrorCode.ServiceUnavailable,
-      data: { reason: 'search_unavailable' },
+      data: { reason: 'search_unavailable', retryable: true },
     });
   });
 
@@ -1200,21 +1601,71 @@ describe('biorxivSearchPreprintsTool', () => {
     expect(text).toContain('service error — retry may help');
   });
 
-  it('format shows revision count when revisionCount > 1', () => {
+  it('format renders "not_attempted" reason pointing to biorxiv_get_preprint', () => {
+    const output = {
+      preprints: [
+        {
+          doi: '10.1101/2024.01.15.575123',
+          enriched: false,
+          enrichment_error: 'not_attempted' as const,
+        },
+      ],
+      partial_results: true,
+    };
+    const blocks = biorxivSearchPreprintsTool.format!(output);
+    const text = (blocks[0] as { text: string }).text;
+    expect(text).toContain(
+      '*Not enriched — one call enriches only its first 100 ranked results; EuropePMC metadata shown. biorxiv_get_preprint returns the full record.*',
+    );
+    expect(text).toContain('enrichment_error: not_attempted');
+  });
+
+  it('format renders no revision count for a EuropePMC-fallback record, which carries none', () => {
+    const blocks = biorxivSearchPreprintsTool.format!({
+      preprints: [
+        { doi: '10.1101/2024.01.15.575123', enriched: false, enrichment_error: 'not_found' },
+      ],
+      partial_results: true,
+    });
+    const text = (blocks[0] as { text: string }).text;
+    expect(text).not.toMatch(/revision/i);
+  });
+
+  it.each([
+    [1, '**Revisions:** 1\n'],
+    [2, '**Revisions:** 2 — latest shown\n'],
+    [3, '**Revisions:** 3 — latest shown\n'],
+  ])('format shows the revision count of an enriched record with %i', (count, line) => {
     const output = {
       preprints: [
         {
           doi: '10.1101/2024.01.15.575123',
           title: 'Test',
+          version: String(count),
           enriched: true,
-          revisionCount: 3,
+          revisionCount: count,
         },
       ],
       partial_results: false,
     };
     const blocks = biorxivSearchPreprintsTool.format!(output);
     const text = (blocks[0] as { text: string }).text;
-    expect(text).toContain('3 revisions');
+    expect(text).toContain(`**Version:** ${count}\n${line}`);
+    expect(text.match(/latest shown/g) ?? []).toHaveLength(count > 1 ? 1 : 0);
+  });
+
+  it('a multi-revision hit carries its count in structuredContent and the latest-shown caveat in content[]', async () => {
+    mockGetDetails.mockResolvedValue([REVISION, { ...REVISION, version: '2', date: '2024-03-01' }]);
+    const result = await runToolContract(
+      biorxivSearchPreprintsTool,
+      { query: 'CRISPR', server: 'biorxiv' } as never,
+      { context: { errors: biorxivSearchPreprintsTool.errors } },
+    );
+    const [hit] = (result.structuredContent as { preprints: Record<string, unknown>[] }).preprints;
+    expect(hit?.revisionCount).toBe(2);
+    expect(hit?.version).toBe('2');
+    const text = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+    expect(text).toContain('**Version:** 2\n**Revisions:** 2 — latest shown\n');
   });
 
   // ── include_abstract ────────────────────────────────────────────────────────
@@ -1318,11 +1769,14 @@ describe('biorxivSearchPreprintsTool', () => {
         '**Awards:** R01GM146257',
         '**Published DOI:** 10.1038/s41586-026-00001-0',
         `**JATS XML:** ${RICH_REVISION.jatsxmlUrl}`,
+        '**Revisions:** 1',
         '**Authors:** Roe R',
         '**Date:** 2024-02-01',
       ]) {
         expect(text).toContain(line);
       }
+      // The fallback record carries no revisionCount, so only the enriched one renders a count.
+      expect(text.match(/\*\*Revisions:\*\*/g)).toHaveLength(1);
     });
 
     it.each([true, false])(
