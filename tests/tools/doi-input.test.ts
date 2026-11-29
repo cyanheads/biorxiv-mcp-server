@@ -351,6 +351,23 @@ describe('biorxiv_get_fulltext — requested version', () => {
     expect(text).toContain(`${BARE}v2.full`);
   });
 
+  it.each([`${BARE}.v2`, `${BARE}.full.v2`])(
+    'reads the dotted revision in %s as the requested version, never the latest',
+    async (doi) => {
+      const result = await contract({ doi });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({ doi: BARE, version: '2' });
+      expect(textOf(result)).toContain(`**DOI:** ${BARE} | **Server:** biorxiv | **Version:** v2`);
+      expect(mockFetchFullText).toHaveBeenCalledWith(
+        'biorxiv',
+        BARE,
+        '2',
+        expect.any(Number),
+        expect.anything(),
+      );
+    },
+  );
+
   it('renders version_conflict with its recovery on both surfaces', async () => {
     const result = await contract({ doi: `${BARE}v2`, version: 3 });
     expect(result.isError).toBe(true);
@@ -402,5 +419,61 @@ describe('biorxiv_get_preprint — pasted forms on both client surfaces', () => 
     expect(text).toContain(`**DOI:** ${BARE}`);
     expect(text).not.toContain('https://doi.org/');
     expect(text).toContain('**doi:**: Invalid DOI format');
+  });
+});
+
+describe('biorxiv_get_preprint — an unrecognized suffix is looked up as sent', () => {
+  const HELD = '10.1101/2024.04.30.591818';
+  const TYPO = `${HELD}.typo`;
+  const SUPPLEMENT = `${HELD}.supplement1`;
+
+  beforeEach(() => {
+    mockGetDetails.mockReset();
+    // Only the bare DOI is on record; api.biorxiv.org answers either suffixed
+    // form with "DOI not recognizable" and an empty collection.
+    mockGetDetails.mockImplementation((doi: string, server: string) =>
+      Promise.resolve(
+        doi === HELD && server === 'biorxiv' ? [{ doi, version: '1', server: 'biorxiv' }] : [],
+      ),
+    );
+  });
+
+  const contract = (dois: string[]) =>
+    runToolContract(biorxivGetPreprintTool, { dois } as never, {
+      context: { errors: biorxivGetPreprintTool.errors },
+    });
+  const textOf = (result: Awaited<ReturnType<typeof contract>>) =>
+    result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+
+  it('fails doi_not_found naming both inputs when neither resolves', async () => {
+    const result = await contract([TYPO, SUPPLEMENT]);
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.NotFound,
+        message: `None of the requested DOIs were found: ${TYPO}, ${SUPPLEMENT}`,
+        data: { reason: 'doi_not_found' },
+      },
+    });
+    const text = textOf(result);
+    expect(text).toContain(`${TYPO}, ${SUPPLEMENT}`);
+    expect(text).toContain('(reason doi_not_found');
+  });
+
+  it('reports each as its own not_found entry beside a DOI that resolves', async () => {
+    const result = await contract([HELD, TYPO, SUPPLEMENT]);
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      preprints: [{ doi: HELD }],
+      failed: [
+        { doi: TYPO, reason: 'not_found', retryable: false },
+        { doi: SUPPLEMENT, reason: 'not_found', retryable: false },
+      ],
+      unprocessed: [],
+    });
+    const text = textOf(result);
+    expect(text).toContain(`- **${TYPO}**: Not found on bioRxiv or medRxiv.`);
+    expect(text).toContain(`- **${SUPPLEMENT}**: Not found on bioRxiv or medRxiv.`);
+    expect(text).toContain('(not_found, retryable: false)');
   });
 });

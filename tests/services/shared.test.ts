@@ -16,6 +16,7 @@ import {
   escapeMarkdown,
   findRateLimit,
   ladderBudgetMs,
+  type NormalizedDoi,
   normalizeDoi,
   normalizeRorId,
   normalizeUpstreamText,
@@ -1195,6 +1196,116 @@ describe('normalizeDoi', () => {
     expect(normalizeDoi(input)).toEqual({ doi: BARE });
   });
 
+  /** Every article-page suffix bioRxiv and medRxiv serve or link after a preprint DOI. */
+  const PAGE_SUFFIXES = [
+    '.abstract',
+    '.full',
+    '.full-text',
+    '.full.pdf',
+    '.full.pdf+html',
+    '.full.txt',
+    '.ppt',
+    '.full.xml',
+    '.figures-only',
+    '.article-info',
+    '.article-metrics',
+    '.supplementary-material',
+    '.external-links',
+    '.e-letters',
+    '.full.print',
+    '.short',
+  ];
+
+  /** A dated bioRxiv identifier, a `10.64898/` one, and a pre-2019 numeric one. */
+  const PREPRINT_IDS = ['10.1101/2024.04.30.591818', BARE, '10.1101/339853'];
+
+  it.each(PAGE_SUFFIXES)(
+    'strips the %s page suffix from every pasted form of a preprint DOI',
+    (suffix) => {
+      for (const doi of PREPRINT_IDS) {
+        const forms: [string, NormalizedDoi][] = [
+          [`${doi}${suffix}`, { doi }],
+          [`${doi}v3${suffix}`, { doi, version: '3' }],
+          [`${doi}V3${suffix.toUpperCase()}`, { doi, version: '3' }],
+          [`${doi}v3${suffix}/`, { doi, version: '3' }],
+          [
+            `https://www.biorxiv.org/content/${doi}v3${suffix}?versioned=true#sec-2`,
+            { doi, version: '3' },
+          ],
+          [`https://www.medrxiv.org/content/${doi}${suffix}/?versioned=true#sec-2`, { doi }],
+          [`${doi}${suffix}.v3`, { doi, version: '3' }],
+          [`${doi}${suffix.toUpperCase()}.V3/`, { doi, version: '3' }],
+          [
+            `https://www.biorxiv.org/content/${doi}${suffix}.v3?versioned=true#sec-2`,
+            { doi, version: '3' },
+          ],
+        ];
+        for (const [input, expected] of forms) expect(normalizeDoi(input), input).toEqual(expected);
+      }
+    },
+  );
+
+  // Only the article pages are pasted forms of a preprint DOI. Any other suffix
+  // stays in the DOI and reaches the lookup's not-found answer, so a typo never
+  // reads as the bare preprint and two inputs never collapse into one record.
+  it.each([
+    '.typo',
+    '.supplement1',
+    '.fulll',
+    '.pdff',
+    '.suppl',
+    '.html',
+    '.pdf+htm',
+    '.x',
+    '.v',
+    'v1.ful',
+    'v2.typo',
+    'v1.full.typo',
+    '.full.pdf.bak',
+  ])('keeps the unrecognized suffix %s in a preprint DOI', (suffix) => {
+    for (const doi of PREPRINT_IDS) {
+      expect(normalizeDoi(`${doi}${suffix}`)).toEqual({ doi: `${doi}${suffix}` });
+    }
+  });
+
+  it('drops a page suffix after an unrecognized one and keeps the unrecognized one', () => {
+    expect(normalizeDoi(`${BARE}.typo.full`)).toEqual({ doi: `${BARE}.typo` });
+    expect(
+      normalizeDoi(`https://www.biorxiv.org/content/${BARE}v1.typo.full.pdf?versioned=true#sec-2`),
+    ).toEqual({ doi: `${BARE}v1.typo` });
+  });
+
+  it.each([
+    ['10.1101/049882.v2', { doi: '10.1101/049882', version: '2' }],
+    ['10.1101/049882.V2', { doi: '10.1101/049882', version: '2' }],
+    [`${BARE}.v3.full`, { doi: BARE, version: '3' }],
+    [`${BARE}.v02/`, { doi: BARE, version: '2' }],
+    [
+      `https://www.biorxiv.org/content/${BARE}.v12.full.pdf+html?versioned=true#sec-1`,
+      { doi: BARE, version: '12' },
+    ],
+    [`${BARE}.full.v2.pdf`, { doi: BARE, version: '2' }],
+  ])('reads the dotted revision in %s as its vN form does', (input, expected) => {
+    expect(normalizeDoi(input)).toEqual(expected);
+  });
+
+  // One revision is read, before or after the page suffixes. A suffix naming two
+  // is ambiguous, so it stays in the DOI unread and reaches the not-found answer.
+  it.each(['v2.full.v3', 'v2.v3', '.v2.v3', '.v2.full.v3', 'V2.FULL.PDF.V3'])(
+    'keeps the suffix %s, which names two revisions, in a preprint DOI',
+    (suffix) => {
+      for (const doi of PREPRINT_IDS) {
+        expect(normalizeDoi(`${doi}${suffix}`)).toEqual({ doi: `${doi}${suffix}` });
+        expect(normalizeDoi(`${doi}${suffix}/`)).toEqual({ doi: `${doi}${suffix}` });
+      }
+    },
+  );
+
+  it('reads no dotted revision that does not follow a digit of the identifier', () => {
+    expect(normalizeDoi('10.1101/abc.v2')).toEqual({ doi: '10.1101/abc.v2' });
+    expect(normalizeDoi('10.1101/abc.full.v2')).toEqual({ doi: '10.1101/abc.full.v2' });
+  });
+
   it('never strips a digit group of the identifier itself', () => {
     expect(normalizeDoi('10.1101/2020.03.26.20044651.full')).toEqual({
       doi: '10.1101/2020.03.26.20044651',
@@ -1220,6 +1331,8 @@ describe('normalizeDoi', () => {
     '10.1371/journal.pone.0123456.t001',
     '10.1111/j.1365-2958.2006.05172.x',
     '10.21203/rs.3.rs-123456/v1',
+    // figshare registers each version as its own DOI, ending in `.vN`.
+    '10.6084/m9.figshare.12345678.v2',
   ])('keeps the suffix of a journal DOI: %s', (doi) => {
     expect(normalizeDoi(doi)).toEqual({ doi });
     expect(normalizeDoi(`https://doi.org/${doi}`)).toEqual({ doi });
@@ -1245,41 +1358,70 @@ describe('normalizeDoi', () => {
     expect(normalizeDoi(`https://doi.org/${input}`)).toEqual(expected);
   });
 
-  describe('reads a journal DOI suffix in linear time', () => {
-    /** Thread CPU microseconds one call takes, the least of three runs. */
+  describe('reads a DOI suffix in linear time', () => {
+    const BASE_CHARS = 5_000;
+    const MAX_CHARS = 320_000;
+
+    /**
+     * Thread CPU microseconds one call takes on `text`, the least of three
+     * batches. A batch runs enough calls to cover {@link MAX_CHARS}, so a 5k
+     * call that takes a few microseconds is timed above the timer's resolution.
+     */
     function cpuMicros(text: string): number {
+      const calls = Math.max(1, Math.round(MAX_CHARS / text.length));
       let best = Number.POSITIVE_INFINITY;
       for (let run = 0; run < 3; run++) {
         const start = process.threadCpuUsage();
-        normalizeDoi(text);
+        for (let call = 0; call < calls; call++) normalizeDoi(text);
         const spent = process.threadCpuUsage(start);
-        best = Math.min(best, spent.user + spent.system);
+        best = Math.min(best, (spent.user + spent.system) / calls);
       }
       return best;
     }
 
-    /** A journal DOI whose suffix is the unit repeated to `chars` characters, then the tail. */
-    const build = (unit: string, chars: number, tail = '') =>
-      `10.1016/j${unit.repeat(Math.ceil(chars / unit.length))}${tail}`;
+    /** `head`, then the unit repeated to `chars` characters, then the tail. */
+    const build = (head: string, unit: string, chars: number, tail: string) =>
+      head + unit.repeat(Math.ceil(chars / unit.length)) + tail;
 
     it.each([
-      ['a long line ending in a real break', '§1 x', '\ny'],
-      ['real breaks throughout', '  \r\n', ''],
-      ['page-format suffixes throughout', '.pdf', ''],
-      ['page-format suffixes ending in another component', '.pdf', '.x'],
-      ['revision-like runs ending in a letter', '1v1', 'x'],
-    ])('%s: 5k → 320k characters', (_shape, unit, tail) => {
-      const timings: number[] = [];
-      for (let chars = 5_000; chars <= 320_000; chars *= 2) {
-        const micros = cpuMicros(build(unit, chars, tail));
-        expect(micros).toBeLessThan(250_000);
-        timings.push(micros);
-      }
-      const first = Math.max(timings[0] ?? 1, 1);
-      const last = timings.at(-1) ?? 0;
-      // Reading the suffix scales linearly with input size.
-      expect(last / first).toBeLessThan(256);
-    });
+      ['journal: a long line ending in a real break', '10.1016/j', '§1 x', '\ny'],
+      ['journal: real breaks throughout', '10.1016/j', '  \r\n', ''],
+      ['journal: page-format suffixes throughout', '10.1016/j', '.pdf', ''],
+      ['journal: page-format suffixes ending in another component', '10.1016/j', '.pdf', '.x'],
+      ['journal: revision-like runs ending in a letter', '10.1016/j', '1v1', 'x'],
+      ['preprint: a long line ending in a real break', '10.1101/1', '§1 x', '\ny'],
+      ['preprint: real breaks throughout', '10.1101/1', '  \r\n', ''],
+      ['preprint: page suffixes throughout', '10.1101/1', '.full', ''],
+      ['preprint: page suffixes ending in an unrecognized one', '10.1101/1', '.full', '.x'],
+      ['preprint: page suffixes ending in a dotted revision', '10.1101/1', '.full', '.v1'],
+      ['preprint: dotted revisions throughout', '10.1101/1', '.v1', ''],
+      ['preprint: revision-like runs ending in a letter', '10.1101/', '1v1', 'x'],
+      ['preprint: dotted revision-like runs ending in a letter', '10.1101/', '1.v1', 'x'],
+      ['preprint: a long digit run', '10.1101/1', '1', ''],
+      ['preprint: a long digit run ending in a dotted revision', '10.1101/1', '1', '.v1'],
+      ['preprint: a revision over a long digit run ending in a letter', '10.1101/1v', '1', 'x'],
+      ['URL: query markers ending in a real break', 'https://doi.org/10.1101/1', '?', '\ny'],
+      ['URL: query markers with breaks throughout', 'https://doi.org/10.1101/1', '?  \r\n', ''],
+    ])(
+      '%s: 5k → 320k characters',
+      (_shape, head, unit, tail) => {
+        const time = (chars: number) => cpuMicros(build(head, unit, chars, tail));
+        // Each size's bound is checked before the next size runs.
+        for (let chars = BASE_CHARS * 2; chars <= MAX_CHARS; chars *= 2) {
+          expect(time(chars)).toBeLessThan(250_000);
+        }
+        // The baseline is timed beside the full-span size in each pair, so both
+        // run in the same core state; the least growth across pairs is kept.
+        const growth: number[] = [];
+        for (let pair = 0; pair < 3; pair++) {
+          const base = Math.max(time(BASE_CHARS), 1);
+          growth.push(time(MAX_CHARS) / base);
+        }
+        // Reading the suffix scales linearly with input size.
+        expect(Math.min(...growth)).toBeLessThan(256);
+      },
+      0,
+    );
   });
 
   it.each([

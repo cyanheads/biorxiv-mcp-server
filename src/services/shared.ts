@@ -63,7 +63,11 @@ export const BIORXIV_DOI_PREFIXES = ['10.1101/', '10.64898/'] as const;
 export interface NormalizedDoi {
   /** Bare DOI, e.g. `10.64898/2026.03.11.711201`. */
   doi: string;
-  /** Revision named by a trailing `vN` (`"2"` for `…711201v2`); absent when none was given. */
+  /**
+   * Revision named by a trailing `vN`, or on a preprint DOI a `.vN` before or
+   * after its page suffixes (`"2"` for `…711201v2`, `…711201.v2`, and
+   * `…711201.full.v2`); absent when none was given.
+   */
   version?: string;
 }
 
@@ -75,15 +79,10 @@ const DOI_URL_PREFIX =
 const DOI_SCHEME_PREFIX = /^doi:\s*/i;
 
 /**
- * An article-page suffix after the DOI's final digit: an optional `vN` revision,
- * then any article-tab suffix (`.full`, `.full.pdf`, `.full.pdf+html`,
- * `.full-text`, `.article-metrics`, `.supplementary-material`, …), then an
- * optional trailing slash, matched case-insensitively. Anchored after a digit,
- * and each tab suffix starts with a letter, so neither a `v` inside a
- * non-numeric identifier nor a `.`-separated digit group is ever stripped —
- * bioRxiv and medRxiv identifiers are digits and dots, ending in a digit.
+ * A URL's query string and fragment: the first `?` or `#` and everything after
+ * it, line breaks included, matched in one pass.
  */
-const ARTICLE_SUFFIX = /(?<=\d)(?:v(\d+))?(?:\.[a-z][\w+-]*)*\/?$/i;
+const URL_QUERY_AND_FRAGMENT = /[?#].*$/s;
 
 /**
  * The page-format tabs a journal DOI is pasted with (`.pdf`, `.full`,
@@ -102,8 +101,33 @@ const PAGE_FORMAT_TABS = new Set([
   'supplementary-material',
 ]);
 
-/** A `vN` revision ending a journal DOI, after a digit, matched case-insensitively. */
-const JOURNAL_REVISION = /(?<=\d)v(\d+)$/i;
+/**
+ * The article-page suffixes a preprint DOI is pasted with, compared lowercased:
+ * the page-format tabs, plus the other pages bioRxiv and medRxiv serve beside
+ * them (`.full.txt`, `.ppt`, `.full.xml`, `.figures-only`, `.external-links`,
+ * `.e-letters`, the `.full.print` print view, and the `.short` abstract view).
+ */
+const PREPRINT_PAGE_SUFFIXES = new Set([
+  ...PAGE_FORMAT_TABS,
+  'txt',
+  'ppt',
+  'xml',
+  'figures-only',
+  'external-links',
+  'e-letters',
+  'print',
+  'short',
+]);
+
+/** A `vN` revision ending a DOI, after a digit, matched case-insensitively. */
+const REVISION = /(?<=\d)v(\d+)$/i;
+
+/**
+ * A preprint revision written as its own `.`-component (the `v2` of `….v2` and
+ * `….full.v2`), matched case-insensitively. Only a preprint reads it: a journal
+ * DOI's `.vN` can be its own component (figshare's `10.6084/m9.figshare.12345678.v2`).
+ */
+const DOTTED_REVISION = /^v(\d+)$/i;
 
 /** `10.` + a registrant code of four or more digits + `/` + a non-empty suffix. */
 const BARE_DOI = /^10\.\d{4,}\/\S+$/;
@@ -112,42 +136,57 @@ const BARE_DOI = /^10\.\d{4,}\/\S+$/;
  * Reduce a pasted preprint or journal reference to its bare DOI. Accepts the bare DOI
  * itself, a `https://doi.org/` or `http(s)://dx.doi.org/` resolver URL, a
  * `doi:` label, or a `{www.}{biorxiv,medrxiv}.org/content/` article URL — any
- * of them with a trailing `vN` revision and an article-tab suffix (`.full`,
- * `.full.pdf`, `.article-metrics`, …).
+ * of them with a trailing `vN` revision, an article-page suffix (`.full`,
+ * `.full.pdf`, `.article-metrics`, …), and a trailing slash.
  * A URL's query string and fragment are dropped. Returns the revision the
  * suffix named alongside the DOI, and `undefined` when what is left is not a
  * DOI — callers raise their `invalid_doi_format` on that.
  *
- * On a DOI under {@link BIORXIV_DOI_PREFIXES}, any article-tab suffix is
- * stripped, only ever as text around the bioRxiv/medRxiv identifier, never
- * characters of one. Any other DOI is a journal's, whose own trailing
- * components (`10.7554/eLife.55185.sa1`, `….pone.0123456.g001`, Wiley's `.x`)
- * name a different record than the DOI without them, so only the page-format
- * tabs (`.pdf`, `.full`, `.full.pdf`, `.full-text`, …) and a `vN` revision
- * after a digit are stripped from it, never one of its own components.
+ * The suffix is read component by component from the end: listed page
+ * suffixes are dropped, and one revision after a digit of the identifier is
+ * read. On a DOI under {@link BIORXIV_DOI_PREFIXES} the list is
+ * {@link PREPRINT_PAGE_SUFFIXES}, and the revision is `vN`, or `.vN` before
+ * or after the page suffixes (`….v2.full`, `….full.v2`). Any other suffix
+ * stays in the DOI, so a typo (`….591818.typo`) reaches the lookup's
+ * not-found answer instead of reading as the bare preprint, and so does a
+ * suffix naming two revisions (`…v2.full.v3`), which is ambiguous. Any other
+ * DOI is a journal's, whose own trailing components
+ * (`10.7554/eLife.55185.sa1`, `….pone.0123456.g001`, Wiley's `.x`) name a
+ * different record than the DOI without them, so only the page-format tabs
+ * (`.pdf`, `.full`, `.full.pdf`, `.full-text`, …) and a `vN` revision are
+ * dropped from it, never one of its own components.
  */
 export function normalizeDoi(input: string): NormalizedDoi | undefined {
   let text = input.trim();
   const url = DOI_URL_PREFIX.exec(text);
   text = url
-    ? text.slice(url[0].length).replace(/[?#].*$/, '')
+    ? text.slice(url[0].length).replace(URL_QUERY_AND_FRAGMENT, '')
     : text.replace(DOI_SCHEME_PREFIX, '');
-  let suffix: RegExpExecArray | null;
-  if (BIORXIV_DOI_PREFIXES.some((prefix) => text.startsWith(prefix))) {
-    suffix = ARTICLE_SUFFIX.exec(text);
-  } else {
-    // Component by component from the end, so the pass stays linear in the input.
-    const parts = text.replace(/\/$/, '').split('.');
-    while (parts.length > 1 && PAGE_FORMAT_TABS.has(parts.at(-1)?.toLowerCase() ?? '')) {
-      parts.pop();
-    }
-    text = parts.join('.');
-    suffix = JOURNAL_REVISION.exec(text);
+  text = text.replace(/\/$/, '');
+  const preprint = BIORXIV_DOI_PREFIXES.some((prefix) => text.startsWith(prefix));
+  const pageSuffixes = preprint ? PREPRINT_PAGE_SUFFIXES : PAGE_FORMAT_TABS;
+  // Component by component from the end, so the pass stays linear in the input.
+  const parts = text.split('.');
+  let end = parts.length;
+  const dotted: string[] = [];
+  while (end > 1) {
+    const part = (parts[end - 1] as string).toLowerCase();
+    const revision = preprint ? DOTTED_REVISION.exec(part) : null;
+    if (revision) dotted.push(revision[1] as string);
+    else if (!pageSuffixes.has(part)) break;
+    end--;
   }
-  const version = suffix?.[1];
-  if (suffix) text = text.slice(0, suffix.index);
-  if (!BARE_DOI.test(text)) return;
-  return version === undefined ? { doi: text } : { doi: text, version: String(Number(version)) };
+  const head = parts.slice(0, end).join('.');
+  const attached = REVISION.exec(head);
+  // One revision is read, after a digit of the identifier. Two are ambiguous, and
+  // a dotted one after a letter is none, so either way the suffix stays in the DOI.
+  if (dotted.length + (attached ? 1 : 0) > 1 || (dotted.length > 0 && !/\d$/.test(head))) {
+    return BARE_DOI.test(text) ? { doi: text } : undefined;
+  }
+  const doi = attached ? head.slice(0, attached.index) : head;
+  const version = attached?.[1] ?? dotted[0];
+  if (!BARE_DOI.test(doi)) return;
+  return version === undefined ? { doi } : { doi, version: String(Number(version)) };
 }
 
 /** A `ror.org` URL in front of the ID, scheme and `www.` optional. */
