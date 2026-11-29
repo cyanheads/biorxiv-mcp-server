@@ -100,7 +100,7 @@ const RevisionSchema = z.object({
     .array(z.string().describe('One award value as upstream records it.'))
     .optional()
     .describe(
-      'Grant award numbers from the funding statement, verbatim and deduplicated — one value can hold several grants run together without a separator. Absent when none. Funder names are not included.',
+      'Grant award numbers from the funding statement, verbatim and deduplicated — one value can hold several grants run together without a separator. api.biorxiv.org sends funding data only on its funder listing, so a DOI lookup carries none: biorxiv_list_recent with a funder filter returns awards on its rows. Funder names are not included.',
     ),
   publishedJournalDoi: z.string().optional().describe('Published journal DOI when accepted.'),
   server: z

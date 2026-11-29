@@ -186,7 +186,7 @@ export const biorxivListRecentTool = tool('biorxiv_list_recent', {
               .array(z.string().describe('One award value as upstream records it.'))
               .optional()
               .describe(
-                'Grant award numbers from the funding statement, verbatim and deduplicated — one value can hold several grants run together without a separator. Absent when none. Funder names are not included.',
+                'Grant award numbers from the funding statement, verbatim and deduplicated — one value can hold several grants run together without a separator. Present only on rows listed under a funder filter, the one listing api.biorxiv.org sends funding data on, and absent there when a row has none. Funder names are not included.',
               ),
             publishedJournalDoi: z
               .string()
