@@ -24,7 +24,8 @@
         "NODE_ENV": "production",
         "BIORXIV_MAILTO": "${user_config.BIORXIV_MAILTO}",
         "BIORXIV_WEB_BASE_URL": "${user_config.BIORXIV_WEB_BASE_URL}",
-        "MEDRXIV_WEB_BASE_URL": "${user_config.MEDRXIV_WEB_BASE_URL}"
+        "MEDRXIV_WEB_BASE_URL": "${user_config.MEDRXIV_WEB_BASE_URL}",
+        "BIORXIV_CLAMP_LIMITS": "${user_config.BIORXIV_CLAMP_LIMITS}"
       }
     }
   },
@@ -56,6 +57,13 @@
       "type": "string",
       "required": false,
       "default": "https://www.medrxiv.org"
+    },
+    "BIORXIV_CLAMP_LIMITS": {
+      "title": "Clamp count limits",
+      "description": "Serve a limit above a tool's per-call cap as the cap, with a notice. Turn off to reject it instead.",
+      "type": "boolean",
+      "required": false,
+      "default": true
     }
   }
 }

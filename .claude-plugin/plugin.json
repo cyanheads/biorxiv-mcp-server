@@ -18,6 +18,12 @@
       "title": "Contact email",
       "description": "Optional. Sent in the User-Agent header for polite API access per Cold Spring Harbor Lab guidelines.",
       "default": ""
+    },
+    "BIORXIV_CLAMP_LIMITS": {
+      "type": "boolean",
+      "title": "Clamp count limits",
+      "description": "Serve a limit above a tool's per-call cap as the cap, with a notice. Turn off to reject it instead.",
+      "default": true
     }
   },
   "mcpServers": {
@@ -26,7 +32,8 @@
       "args": ["-y", "@cyanheads/biorxiv-mcp-server"],
       "env": {
         "MCP_TRANSPORT_TYPE": "stdio",
-        "BIORXIV_MAILTO": "${user_config.BIORXIV_MAILTO}"
+        "BIORXIV_MAILTO": "${user_config.BIORXIV_MAILTO}",
+        "BIORXIV_CLAMP_LIMITS": "${user_config.BIORXIV_CLAMP_LIMITS}"
       }
     }
   }

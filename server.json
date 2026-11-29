@@ -42,6 +42,13 @@
           "default": "https://www.medrxiv.org"
         },
         {
+          "name": "BIORXIV_CLAMP_LIMITS",
+          "description": "Serve a limit above a tool's per-call cap as the cap, with a notice. Set false to reject it and advertise the cap as the schema maximum instead.",
+          "format": "boolean",
+          "isRequired": false,
+          "default": "true"
+        },
+        {
           "name": "MCP_LOG_LEVEL",
           "description": "Sets the minimum log level for output (e.g., 'debug', 'info', 'warn').",
           "format": "string",
@@ -85,6 +92,13 @@
           "format": "string",
           "isRequired": false,
           "default": "https://www.medrxiv.org"
+        },
+        {
+          "name": "BIORXIV_CLAMP_LIMITS",
+          "description": "Serve a limit above a tool's per-call cap as the cap, with a notice. Set false to reject it and advertise the cap as the schema maximum instead.",
+          "format": "boolean",
+          "isRequired": false,
+          "default": "true"
         },
         {
           "name": "MCP_HTTP_HOST",
