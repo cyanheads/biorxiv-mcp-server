@@ -4,7 +4,7 @@ description: Search syntax, identifier origins, and counting gates for the biorx
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.2"
+  version: "1.3"
 ---
 
 ## Scope
@@ -30,8 +30,8 @@ No citation counts and no journal-article content beyond the crosswalk record. P
 
 - **Spell out synonyms yourself.** Synonym expansion is off, so `"heart attack"` misses the far larger set written `"myocardial infarction"`. Search `"heart attack" OR "myocardial infarction"`.
 - **Scope by field when precision matters.** A bare term or phrase matches more than the title and abstract. `TITLE_ABS:"…"`, `TITLE:"…"`, `ABSTRACT:"…"`, `AUTH:"…"`, and `AFF:"…"` all work inside `query`; `TITLE_ABS:"base editing"` and `TITLE:"base editing"` each match fewer records than the bare phrase.
-- **Author names.** `author` becomes `AUTH:"…"`. Citation forms such as `Bucher, G.`, `Doudna, J.A.`, and `Doudna, Jennifer` become `Bucher G`, `Doudna JA`, and `Doudna Jennifer`. Use `queryEcho.author` to see the spelling that selected the results. In a reported EuropePMC snapshot, `Doudna JA` matched fewer records than `Doudna J`. Start with surname and first initial and confirm identity from co-authors and institution.
-- **Search defaults and continuation.** Search requests 10 rows with abstracts when available. Follow `nextCursorMark` with the same filters, even when a page has few usable records. A short upstream page ends the walk.
+- **Author names.** `author` becomes `AUTH:"…"`. Citation forms, dotted or not, such as `Bucher, G`, `Doudna, J.A.`, `De Paepe, A L`, `Lasky-Su J A.`, and `Doudna, Jennifer` become `Bucher G`, `Doudna JA`, `De Paepe AL`, `Lasky-Su JA`, and `Doudna Jennifer`. Double quotes are stripped; an `author` of quotes alone is ignored with a notice beside a `query` and refused as `invalid_arguments` without one. Use `queryEcho.author` to see the spelling that selected the results. In a reported EuropePMC snapshot, `Doudna JA` matched fewer records than `Doudna J`. Start with surname and first initial and confirm identity from co-authors and institution.
+- **Search defaults and continuation.** Search requests 10 rows with abstracts when available. A `limit` up to 400 is served, but only the first 100 results are enriched from bioRxiv/medRxiv: each result past them carries EuropePMC metadata and abstract with `enriched: false` and `enrichment_error: "not_attempted"`, and no `category`. To have every row enriched, page with a `limit` of 100 or less and follow each `nextCursorMark`; for a few, read them in full with `biorxiv_get_preprint`. Follow `nextCursorMark` with the same filters, even when a page has few usable records. A short upstream page ends the walk.
 - **Query syntax hints.** When EuropePMC confirms zero matches, look for a notice naming a clear defect and how to repair it before broadening the search.
 - **`server` scopes the search itself**, not only enrichment: `"medrxiv"` returns medRxiv preprints only.
 - **The date window is first posting; the record shows the latest revision.** `date_from` / `date_to` filter on when v1 appeared, while each result's `date` and `version` are the latest revision's: a January 2024 window returned `10.1101/2024.01.29.577624` dated 2024-12-15, v2. Never re-filter search results on `date` to enforce the window.
@@ -39,8 +39,8 @@ No citation counts and no journal-article content beyond the crosswalk record. P
 ### Posting-date listing (`biorxiv_list_recent`)
 
 - **Rows are revisions, and `total` counts them.** A revised preprint reappears on the day its new version posts, under its old DOI and `version` 2, 3, …. bioRxiv's 2026-10-01..07 listing held 1,460 rows, of which 1,092 were new preprints. To count new preprints, read each server's `newPreprints` from the first page, which carries the whole listing's count for those filters; to list them, keep `version` `"1"` rows.
-- **It has no keyword filter.** At 30 rows a page, one bioRxiv week runs to dozens of pages. For a topic within a window, search with `date_from` / `date_to` and filter enriched results on `category` locally; reserve the listing for a complete category census or for the last day or two that EuropePMC has not indexed yet.
-- **A funder filter is not a funder's output.** It reaches only records api.biorxiv.org linked to that ROR ID: NIH (`01cwqze88`) returned 9 rows for that same week, all of them revisions. Report what it returns as "preprints bioRxiv links to this funder", never as everything the funder supported.
+- **It has no keyword filter.** A page is at most 30 rows (`limit` takes up to 30), so one bioRxiv week runs to dozens of pages. For a topic within a window, search with `date_from` / `date_to` and filter enriched results on `category` locally; reserve the listing for a complete category census or for the last day or two that EuropePMC has not indexed yet.
+- **A funder filter is not a funder's output.** It reaches only records api.biorxiv.org linked to that ROR ID, and funder metadata is sparse before April 2025 (NIH `01cwqze88`, 2024-05-01..07: 5 rows). As of 2026-11-29, NIH returned 73 rows for 2026-10-01..07, 50 of them new preprints; NSF (`021nxhr62`) returned 282 rows for 2026-08, 194 new, and 32 and 20 with `category` Neuroscience. Its rows carry `awards`. Report what it returns as "preprints bioRxiv links to this funder", never as everything the funder supported.
 
 ### Journal crosswalk
 

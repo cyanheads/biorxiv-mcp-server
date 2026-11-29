@@ -2,7 +2,7 @@
 
 **Server:** biorxiv-mcp-server
 **Version:** 0.6.0
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.22`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.24`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
 **MCP SDK:** `@modelcontextprotocol/server` ^2.4.0
 **Zod:** ^4.6.7
@@ -103,9 +103,9 @@ export function getServerConfig(): z.infer<typeof ServerConfigSchema> {
 }
 ```
 
-`parseEnvConfig` maps Zod schema paths → env var names so validation errors name the actual variable rather than the internal path. It reads an empty string and an unsubstituted whole-value `${…}` placeholder (an MCPB optional field left blank) as unset, so an optional field stays `undefined` and a defaulted field takes its default — no per-field `z.preprocess` guard needed.
+`parseEnvConfig` maps Zod schema paths → env var names so validation errors name the actual variable rather than the internal path. Throws `ConfigurationError`, which the framework prints as a clean startup banner when the call runs in `setup()` — as this server's does, from the service constructors; a call at import, such as a module-scope `disabledTool()` gate, exits on the raw stack instead. It reads an empty string and an unsubstituted whole-value `${…}` placeholder (an MCPB optional field left blank) as unset, so an optional field stays `undefined` and a defaulted field takes its default — no per-field `z.preprocess` guard needed.
 
-For env booleans use `z.stringbool()`, never `z.coerce.boolean()` — `Boolean("false")` is `true`, so a coerced flag can't be disabled through the environment. `z.stringbool()` parses `true/false/1/0/yes/no/on/off` and rejects anything else, so `=false` actually disables.
+For env booleans use `z.stringbool()`, never `z.coerce.boolean()` — `Boolean("false")` is `true`, so a coerced flag can't be disabled through the environment. `z.stringbool()` parses `true/false`, `1/0`, `yes/no`, `on/off`, `y/n`, and `enabled/disabled` (any case) and rejects anything else, so `=false` actually disables.
 
 ### Server identity and instructions
 
@@ -154,7 +154,7 @@ Handlers receive a unified `ctx` object. Key properties:
 
 Handlers throw — the framework catches, classifies, and formats.
 
-**Recommended: typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on `tool()` / `resource()` to receive `ctx.fail(reason, …)` typed against the reason union. TypeScript catches typos at compile time, `data.reason` is auto-populated for observability, linter enforces conformance against the handler body. `recovery` is required (≥ 5 words, lint-validated) — the single source of truth for the agent's next move. The framework puts it on the wire whenever a failure carrying that `reason` arrives without a hint — a bare `ctx.fail('reason')` or a service throw with `data: { reason }` — as `data.recovery.hint`, mirrored into `content[]` text unless the message already contains it verbatim; override with an explicit `{ recovery: { hint: '...' } }` when dynamic runtime context matters (a computed wait). Every error envelope also carries `data.requestId`, the id the server's log records for that call carry, and `content[]` closes with `(reason … · request <id>)`. Every declared reason must be named by a literal `ctx.fail('<reason>'` or `ctx.recoveryFor('<reason>')` in its handler — `lint:mcp`'s `error-contract-unthrown` flags one that isn't; mark an entry the service layer throws with `thrownBy: 'service'` so the rule skips it — lint-only metadata, nothing at runtime reads it. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
+**Recommended: typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on `tool()` / `resource()` to receive `ctx.fail(reason, …)` typed against the reason union. TypeScript catches typos at compile time, `data.reason` is auto-populated for observability, linter enforces conformance against the handler body. `recovery` is required (≥ 5 words, lint-validated) — the single source of truth for the agent's next move. The framework puts it on the wire whenever a failure carrying that `reason` arrives without a hint — a bare `ctx.fail('reason')` or a service throw with `data: { reason }` — as `data.recovery.hint`, mirrored into `content[]` text unless the message already contains it verbatim; override with an explicit `{ recovery: { hint: '...' } }` when dynamic runtime context matters (a computed wait). A declared `retryable` reaches the same failures the same way, as `data.retryable`, unless the throw sets its own. Every error envelope also carries `data.requestId`, the id the server's log records for that call carry, and `content[]` closes with `(reason … · request <id>)`. Every declared reason must be named by a literal `ctx.fail('<reason>'` or `ctx.recoveryFor('<reason>')` in its handler — `lint:mcp`'s `error-contract-unthrown` flags one that isn't; mark an entry the service layer throws with `thrownBy: 'service'` so the rule skips it — lint-only metadata, nothing at runtime reads it. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
 
 ```ts
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
@@ -193,7 +193,7 @@ See framework CLAUDE.md and the `api-errors` skill for the full auto-classificat
 src/
   index.ts                              # createApp() entry point
   config/
-    server-config.ts                    # bioRxiv-specific env vars (BIORXIV_MAILTO, API base URLs)
+    server-config.ts                    # bioRxiv-specific env vars (BIORXIV_MAILTO, API base URLs, BIORXIV_CLAMP_LIMITS)
   services/
     shared.ts                           # Shared utilities (detectHtmlError, normalizeDoi, normalizeRorId,
                                         #   normalizeUpstreamText, escapeMarkdown, isValidCalendarDate,
@@ -202,12 +202,14 @@ src/
                                         #   retryWithinBudget, firstHit, CALL_BUDGET_MS, SERVER_VERSION)
     upstream-text-tables.ts             # Closed tables normalizeUpstreamText reads: Highwire placeholders, section headings
     biorxiv/
-      biorxiv-service.ts                # BiorxivApiService — details, publications, pubs endpoints
+      biorxiv-service.ts                # BiorxivApiService — details, funder, pubs, publisher endpoints
       types.ts                          # Domain types (Preprint, PublishedVersion, …)
     biorxiv-fulltext/
       biorxiv-fulltext-service.ts       # BiorxivFullTextService — article-page HTML → Markdown, cached per version
     europe-pmc/
       europe-pmc-service.ts             # EuropePmcService — preprint keyword search
+      normalize-author.ts               # normalizeAuthor — citation-form author → AUTH: phrase
+      query-syntax-hint.ts              # querySyntaxHint — names a clear syntax defect when a query matches nothing
       types.ts                          # EuropePMC response types
   mcp-server/
     tools/definitions/
@@ -218,6 +220,8 @@ src/
       biorxiv-list-published-versions.tool.ts
       biorxiv-get-fulltext.tool.ts
       biorxiv-list-categories.tool.ts
+    tools/utils/
+      limit-clamp.ts                    # limitSchema / clampLimit — a capped `limit`, served as the cap or rejected per BIORXIV_CLAMP_LIMITS
 ```
 
 ---
@@ -235,14 +239,14 @@ src/
 
 ## Domain Conventions
 
-- **DOI format:** `10.1101/YYYY.MM.DD.NNNNNN` or `10.64898/…` (`BIORXIV_DOI_PREFIXES` in `src/services/shared.ts`). Run every DOI input through `normalizeDoi()` (same file), which strips doi.org/article URLs, `doi:`, and `vN`/`.full` suffixes and returns `undefined` for anything still malformed — the bioRxiv API returns empty collections for malformed DOIs without an error code. Every DOI path key goes through `doiPathKey()` (`biorxiv-service.ts`), which sends each slash after the first as `%252F`: the API reads only the first two path segments, a raw second slash on `/details` draws an Apache 404 identical to a missing route's, and the double-encoded form reaches the API whole (HTTP 200, empty collection when absent) — so a `/details` 404 always means failure, never "not found". `/pubs` keyed by preprint DOI never parses a `10.64898/` DOI; see `getPublishedVersionByJournalDoi()`. `/pubs` is also keyed by journal DOI: `biorxiv_get_published_version` reads any DOI outside the two prefixes as a journal article's and resolves it there alone, never on `/details`. Cold Spring Harbor Laboratory Press journal DOIs (`10.1101/gr.…`, `gad.…`, `lm.…`) carry the preprint prefix, and neither endpoint recognizes them.
+- **DOI format:** `10.1101/YYYY.MM.DD.NNNNNN` or `10.64898/…` (`BIORXIV_DOI_PREFIXES` in `src/services/shared.ts`). Run every DOI input through `normalizeDoi()` (same file), which strips doi.org/article URLs, `doi:`, the listed article-page suffixes, and one `vN`/`.vN` revision (any other suffix stays in the DOI and reaches `not_found`) and returns `undefined` for anything still malformed — the bioRxiv API returns empty collections for malformed DOIs without an error code. An answer with no `collection` array is never read as empty: `request()`/`readAnswer()` in `biorxiv-service.ts` retry it, then fail `upstream_unavailable`. Every DOI path key goes through `doiPathKey()` (`biorxiv-service.ts`), which sends each slash after the first as `%252F`: the API reads only the first two path segments, a raw second slash on `/details` draws an Apache 404 identical to a missing route's, and the double-encoded form reaches the API whole (HTTP 200, empty collection when absent) — so a `/details` 404 always means failure, never "not found". `/pubs` keyed by preprint DOI never parses a `10.64898/` DOI; see `getPublishedVersionByJournalDoi()`. `/pubs` is also keyed by journal DOI: `biorxiv_get_published_version` reads any DOI outside the two prefixes as a journal article's and resolves it there alone, never on `/details`. Cold Spring Harbor Laboratory Press journal DOIs (`10.1101/gr.…`, `gad.…`, `lm.…`) carry the preprint prefix, and neither endpoint recognizes them.
 - **Category spelling:** the listing API filters only on lowercase with `/` and `_` read as a space (`hiv aids`), and answers anything else with its unfiltered listing, echoing `messages[0].category: "all"`. `BiorxivApiService` owns the spelling and flags `categoryIgnored`; never present a flagged page as filtered.
-- **Funder data:** upstream funder `name`s and ROR `id`s on records are misattributed — expose only `awards` (verbatim, never split), never a funder name or ID. The listing's `funder` filter takes a bare ROR ID (`normalizeRorId()` strips the URL form and checks the checksum), is bioRxiv-only, and `"funder value not found"` (flagged `funderNotFound`) is an error, never an empty page.
+- **Funder data:** records expose only `awards` (verbatim, never split), never a funder name or ID. `/details` funder arrays named unrelated organizations and `/details` no longer sends one; `/funder` rows name their funders with real ROR IDs, and exposing those would be new output. The listing's `funder` filter takes a bare ROR ID (`normalizeRorId()` strips the URL form and checks the checksum) and reads `/funder`, with the ROR ID as a path segment; only that listing's rows carry funder arrays, so only they carry `awards`. It is bioRxiv-only (medRxiv answers `no posts found` to every funder). An unknown ID answers `"funder value not found"` (flagged `funderNotFound`), an error, never an empty page; a known ID with no rows answers `no posts found`, a real empty page.
 - **`/details` record fields:** title, authors, and date are per-revision, but `abstract` is the latest revision's, repeated on every revision — `getDetails()` returns revisions in ascending version order and keeps it on the last, so `revisions.at(-1)` is the latest wherever it is read, and a listing row's abstract is its preprint's latest. Record `server` is the queried server in lowercase (`normalizeRevision()`), never upstream's `"bioRxiv"`, so it round-trips into any `server` input.
 - **Server parameter:** `"biorxiv" | "medrxiv" | "both"`. Default to `"both"`, including for DOI-resolution tools — both servers issue `10.1101/` DOIs, so the DOI never identifies the server and a single-server default silently misses records held by the other. Fan out via `Promise.allSettled` when `"both"` and name the answering server in the output — except a lookup for one DOI that one server's answer settles (each DOI in `biorxiv_get_preprint`, `biorxiv_get_fulltext` resolution, `biorxiv_get_published_version`'s crosswalk and `/details` steps, `biorxiv_search_preprints` enrichment of a DOI with neither preprint prefix): it runs through `firstHit()`, which ends the moment the server holding the DOI answers and aborts the other leg, so a stalled server that does not hold it never spends the call's budget.
-- **Pagination:** integer `cursor` row offset. The API fixes its page (30 rows on `/details` listings, 100 on `/pubs`) and takes no size parameter, so no `limit` is ever sent upstream. `biorxiv_list_published_versions` slices its page locally with `limit` (default 25) and continues at `nextCursor`; `biorxiv_list_recent` takes none.
+- **Pagination:** integer `cursor` row offset. The API fixes its page (30 rows on `/details` and `/funder` listings, from any offset; 100 on `/pubs`) and takes no size parameter, so no `limit` is ever sent upstream. Both listings slice their page locally with `limit` and continue at `nextCursor` (cursor plus rows served): `biorxiv_list_recent` default 30, cap 30; `biorxiv_list_published_versions` default 25, cap 100. A `limit` above a cap goes through `limitSchema`/`clampLimit` (`src/mcp-server/tools/utils/limit-clamp.ts`): served as the cap with a notice, or rejected when `BIORXIV_CLAMP_LIMITS=false`.
 - **Two-server pagination:** when `server="both"`, surface per-server state: `{ biorxiv: { cursor, total }, medrxiv: { cursor, total } }`. A merged cursor is ambiguous. A server whose cursor overshot is flagged `exhausted`: the posting-date listing reports `total: 0` there, and the publication-date listing reports no total at all, so its exhausted entry carries none.
-- **EuropePMC enrichment:** `biorxiv_search_preprints` uses EuropePMC for relevance then enriches matching DOIs via the details endpoint. Enrichment routes based on `input.server` — when explicit ("biorxiv" or "medrxiv"), always use that server. The `10.1101/` and `10.64898/` prefixes are a hint only within `server="both"` to try bioRxiv first, then medRxiv when bioRxiv answers empty, never a reliable discriminator (both servers issue them). The ranked search stays `resulttype=lite`, which never carries an abstract; records that fall back to EuropePMC metadata get theirs from one DOI-keyed `resultType=core` query (`getAbstracts`), made only when abstracts are requested and something fell back. A failed lookup is a notice, never a failed search.
+- **EuropePMC enrichment:** `biorxiv_search_preprints` uses EuropePMC for relevance then enriches matching DOIs via the details endpoint. Enrichment routes based on `input.server` — when explicit ("biorxiv" or "medrxiv"), always use that server. The `10.1101/` and `10.64898/` prefixes are a hint only within `server="both"` to try bioRxiv first, then medRxiv when bioRxiv answers empty, never a reliable discriminator (both servers issue them). The ranked search stays `resulttype=lite`, which never carries an abstract; records that fall back to EuropePMC metadata get theirs from DOI-keyed `resultType=core` queries (`getAbstracts`, a form-urlencoded POST to `searchPOST`), made only when abstracts are requested: one for the `not_attempted` records, started beside enrichment since it depends on none of it, and one after enrichment for the records whose enrichment failed (0–2 requests a call, each degrading on its own). One call reads up to 400 ranked results (`limit` cap) but enriches only the first 100; the rest are marked `enrichment_error: "not_attempted"` and keep their EuropePMC metadata. A failed lookup is a notice, never a failed search.
 - **`format()` must be content-complete:** Claude Desktop reads `content[]` from `format()`, not `structuredContent`. Revision list, crosswalk data, pagination state, and every abstract a record carries must all appear in the rendered markdown, not just counts. `include_abstract` (default `false` on `biorxiv_list_recent` and `biorxiv_list_published_versions`, `true` on `biorxiv_search_preprints`) removes the abstract from both surfaces together and no other field.
 - **Upstream text in `format()`:** run titles and abstracts through `normalizeUpstreamText()` in the service (never in `format()`), and pass every upstream free-text field through `escapeMarkdown()` where `format()` interpolates it. It escapes only characters that would change rendering (`A\*T`, `\<COMP id>`; `p<0.05` and `cc_by` stay raw), because agents copy spans out of `content[]` — keep it that narrow. Never escape DOIs, URLs, `structuredContent`, or `biorxiv_get_fulltext`'s extracted `content`.
 - **Polite access:** include `BIORXIV_MAILTO` in the `User-Agent` header when set: `biorxiv-mcp-server/${SERVER_VERSION} (mailto:${config.mailto})`. The env var is optional — omit the mailto segment when not configured.
@@ -387,7 +391,7 @@ security: false                            # optional — true ONLY for a source
 ```ts
 // Framework — z is re-exported, no separate zod import needed
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { McpError, JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 
 // Server's own code — via path alias
 import { getBiorxivApiService } from '@/services/biorxiv/biorxiv-service.js';

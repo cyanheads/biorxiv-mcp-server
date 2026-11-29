@@ -47,9 +47,9 @@ bioRxiv and medRxiv preprints, metadata and full text. Search by keyword and aut
 
 ### `biorxiv_get_preprint` <sub>tool</sub>
 
-- Takes DOIs bare or pasted (`https://doi.org/…`, `doi:…`, a `biorxiv.org`/`medrxiv.org` article URL, a `vN` or `.full` suffix), scoped to `biorxiv`, `medrxiv`, or `both` (default `both`)
+- Takes DOIs bare or pasted (`https://doi.org/…`, `doi:…`, a `biorxiv.org`/`medrxiv.org` article URL, an article-page suffix such as `.full`, a `vN` or `.vN` revision), scoped to `biorxiv`, `medrxiv`, or `both` (default `both`)
 - Accepts up to 200 entries and looks up the first 10 distinct DOIs; the rest come back in `unprocessed[]` to pass in another call. A repeated DOI is looked up once, and every list keeps input order
-- Each preprint returns its full revision history in `revisions[]` — title, authors, category, license, `awards`, `jatsxmlUrl`, `publishedJournalDoi` once accepted, and the `server` it was found on (`biorxiv` or `medrxiv`, ready to pass back as `server`). Funder names are omitted because the upstream API misattributes them
+- Each preprint returns its full revision history in `revisions[]` — title, authors, category, license, `jatsxmlUrl`, `publishedJournalDoi` once accepted, and the `server` it was found on (`biorxiv` or `medrxiv`, ready to pass back as `server`). Funder names are omitted, and `awards` come only from the upstream's funder listing: `/details` sends no funder data, so they appear on `biorxiv_list_recent` rows under a `funder` filter, not here
 - The abstract sits on the latest revision only: the upstream API keeps one abstract per preprint. An earlier revision's own abstract is on its article page, through `biorxiv_get_fulltext` with `version`
 - A DOI that fails lands in `failed[]` with a `reason` (`not_found`, `invalid_doi_format`, `upstream_unavailable`, `rate_limited`) and a `retryable` flag; `not_found` only when every attempted server answered
 - After a confirmed miss, try `server: "both"` for a preprint DOI searched on only one server. If you have a journal article DOI outside the known preprint prefixes (`10.1101/`, `10.64898/`), try `biorxiv_get_published_version`
@@ -58,8 +58,9 @@ bioRxiv and medRxiv preprints, metadata and full text. Search by keyword and aut
 
 ### `biorxiv_list_recent` <sub>tool</sub>
 
-- Takes a `start_date`/`end_date` interval, `server` (default `both`), and optional `category` (a value from `biorxiv_list_categories`) and bioRxiv-only `funder` (a ROR ID) filters; a filter that cannot be applied raises `invalid_category` or `invalid_funder`
-- Pages of 30 advance with an integer `cursor`, tracked per server (`{ biorxiv: { cursor, total, newPreprints }, medrxiv: { cursor, total, newPreprints } }`); a cursor past the last page is marked `exhausted: true`, and a server that did not answer is named in `failed[]`
+- Takes a `start_date`/`end_date` interval, `server` (default `both`), and optional `category` (a value from `biorxiv_list_categories`) and bioRxiv-only `funder` (a ROR ID) filters; a filter that cannot be applied raises `invalid_category` or `invalid_funder`. The funder filter reads bioRxiv's `/funder` listing, and its rows carry `awards`, which no other tool's records do
+- Returns `limit` rows per server (default 30, cap 30; a larger value is served as 30 with a notice, and `BIORXIV_CLAMP_LIMITS=false` rejects it) from an integer `cursor` row offset, continued at each server's `nextCursor` (the cursor plus the rows served); any offset works. State is tracked per server (`{ biorxiv: { cursor, total, newPreprints }, medrxiv: { cursor, total, newPreprints } }`); a cursor past the last page is marked `exhausted: true`, and a server that did not answer is named in `failed[]` with its `reason` and `retryable`, plus `retryAfter` when a 429 named a wait
+- Every page with rows left carries a continuation notice naming the cursor to pass
 - Rows are revisions: `total` counts every version posted in the interval, while `newPreprints` counts the preprints whose first version posted in it, as the API reports it (absent when the API sends no count)
 - Abstracts are omitted by default; `include_abstract: true` adds them. Each is the preprint's latest-revision abstract, even on a row for an earlier revision
 
@@ -67,10 +68,11 @@ bioRxiv and medRxiv preprints, metadata and full text. Search by keyword and aut
 
 ### `biorxiv_search_preprints` <sub>tool</sub>
 
-- Takes `query` and/or `author`, optional `date_from`/`date_to` and `server` (default `both`). It requests 10 rows by default and caps a valid `limit` above 100 with a notice
-- The `author` filter normalizes citation forms such as `Bucher, G.` to `Bucher G`, `Doudna, J. A.` to `Doudna JA`, and `Doudna, Jennifer` to `Doudna Jennifer`. `queryEcho.author` shows the spelling used for the search
-- Pass `nextCursorMark` back as `cursor_mark` with the same filters. A short upstream page has no continuation. A full upstream page may carry a cursor even if some rows had no DOI and were dropped
-- EuropePMC ranks the matches (it indexes new preprints within 1–2 days of posting) and the bioRxiv/medRxiv API enriches them with the same fields as `biorxiv_get_preprint`; a record left with EuropePMC metadata only carries `enriched: false` and an `enrichment_error` (`service_error`, `rate_limited`, `not_found`), with `partial_results` set
+- Takes `query` and/or `author`, optional `date_from`/`date_to` and `server` (default `both`). It requests 10 rows by default and serves a `limit` above 400 as 400 with a notice (`BIORXIV_CLAMP_LIMITS=false` rejects it instead)
+- The `author` filter normalizes citation forms, dotted or not, such as `Bucher, G` to `Bucher G`, `Doudna, J. A.` to `Doudna JA`, `De Paepe, A L` to `De Paepe AL`, and `Doudna, Jennifer` to `Doudna Jennifer`. Double quotes are stripped; an `author` of quotes alone is ignored with a notice beside a `query` and refused as `invalid_arguments` without one. `queryEcho.author` shows the spelling used for the search
+- Pass `nextCursorMark` back as `cursor_mark` with the same filters. A short upstream page has no continuation. A full upstream page may carry a cursor even if some rows had no DOI and were dropped; a notice counts the dropped rows, and `truncated` keys on EuropePMC's raw rows, so `shown` can sit below `cap`
+- EuropePMC ranks the matches (it indexes new preprints within 1–2 days of posting) and the bioRxiv/medRxiv API enriches the first 100 with the same fields as `biorxiv_get_preprint`; records past 100 keep their EuropePMC metadata and abstract with `enriched: false` and `enrichment_error: "not_attempted"` (to have every result enriched, repeat the search with `limit` 100 or less and follow each page's `nextCursorMark`; for a few, pass their DOIs to `biorxiv_get_preprint`, up to 10 per call). A record left with EuropePMC metadata only carries `enriched: false` and an `enrichment_error` (`service_error`, `rate_limited`, `not_found`), with `partial_results` set
+- Each enriched record carries `**Revisions:** N — latest shown` beside its version in the text output when N is above 1, and `**Revisions:** 1` otherwise
 - Abstracts are included by default when available. Set `include_abstract: false` to omit them
 - When EuropePMC confirms no matches, the notice can point out a clear syntax defect in `query`, such as an unmatched parenthesis or a missing Boolean operand
 
@@ -87,7 +89,7 @@ bioRxiv and medRxiv preprints, metadata and full text. Search by keyword and aut
 ### `biorxiv_list_published_versions` <sub>tool</sub>
 
 - Takes a `start_date`/`end_date` interval of journal publication dates and `server` (default `both`); each row matches the record `biorxiv_get_published_version` returns, and may be a preprint posted years earlier
-- Returns `limit` rows per server (default 25, up to the API's 100-row page) from an integer `cursor`, continued at each server's `nextCursor`; a cursor past the last row is marked `exhausted: true`, and a server that did not answer is named in `failed[]`
+- Returns `limit` rows per server (default 25, cap 100, the API's page; a larger value is served as 100 with a notice, and `BIORXIV_CLAMP_LIMITS=false` rejects it) from an integer `cursor`, continued at each server's `nextCursor`; a cursor past the last row is marked `exhausted: true`, and a server that did not answer is named in `failed[]` with its `reason` and `retryable`, plus `retryAfter` when a 429 named a wait
 - Optional `publisher`, a journal DOI prefix (`10.7554` for eLife), lists only the bioRxiv preprints published under it; `server: "both"` queries bioRxiv alone, and `server: "medrxiv"` or a prefix the API does not recognize raises `invalid_publisher`. These rows carry no journal name, authors, or abstract
 - Abstracts are omitted by default; `include_abstract: true` adds them
 
@@ -95,7 +97,7 @@ bioRxiv and medRxiv preprints, metadata and full text. Search by keyword and aut
 
 ### `biorxiv_get_fulltext` <sub>tool</sub>
 
-- Takes a DOI, `server` (default `both`), and an optional `version` (or a `vN` suffix; the two must agree, and a version the preprint lacks raises `version_not_found`); returns Markdown extracted from the rendered HTML article page, naming the answering `server`
+- Takes a DOI, `server` (default `both`), and an optional `version` (or a `vN` or `.vN` suffix; the two must agree, and a version the preprint lacks raises `version_not_found`); returns Markdown extracted from the rendered HTML article page, naming the answering `server`
 - Table cells are not on the page: each table keeps its caption, and `omittedTables` names it with the URL that serves its cells
 - Pages via `offset`/`limit` characters (default 20,000), reporting `totalChars`, `remainingChars`, `hasMore`, and `wordCount`; PDF-only preprints and blocked pages raise `fulltext_unavailable`, routing to `biorxiv_get_preprint`
 - A confirmed DOI miss gives the same next steps as `biorxiv_get_preprint`
@@ -124,6 +126,7 @@ bioRxiv-specific:
 Agent-friendly output:
 
 - Graceful partial failure — per-DOI and per-server failures land in `failed[]` with a typed `reason` and `retryable` flag instead of aborting the call
+- No silent empties — an `api.biorxiv.org` answer without its `collection` array is retried, then fails as a retryable `upstream_unavailable`, never reading as an empty page
 - Rate-limit transparency — a 429 surfaces as `reason: "rate_limited"` with the parsed `retryAfter` wait, distinct from `upstream_unavailable`
 - Typed enrichment status — `biorxiv_search_preprints` results carry `enriched` plus a typed `enrichment_error` (`service_error` / `rate_limited` / `not_found`)
 - Clean titles and abstracts — export markup and symbol placeholders (`{beta}`, `[&ge;]`) are resolved to plain text
@@ -166,6 +169,7 @@ All configuration is validated at startup via Zod schemas in `src/config/server-
 | `BIORXIV_MAILTO` | Email address for the `User-Agent` header; optional but recommended. | — |
 | `BIORXIV_API_BASE_URL` | Override the bioRxiv API base URL. | `https://api.biorxiv.org` |
 | `EUROPEPMC_API_BASE_URL` | Override the EuropePMC base URL. | `https://www.ebi.ac.uk/europepmc/webservices/rest` |
+| `BIORXIV_CLAMP_LIMITS` | When `true`, a `limit` above a tool's per-call cap (search 400, published versions 100, recent 30) is served as the cap with a notice, and the schema advertises no maximum. When `false`, the cap is the schema maximum and a larger value is rejected. | `true` |
 | `BIORXIV_WEB_BASE_URL` | Override the bioRxiv website base URL (full-text HTML source for `biorxiv_get_fulltext`). | `https://www.biorxiv.org` |
 | `MEDRXIV_WEB_BASE_URL` | Override the medRxiv website base URL (full-text HTML source for `biorxiv_get_fulltext`). | `https://www.medrxiv.org` |
 | `MCP_TRANSPORT_TYPE` | Transport: `stdio` or `http`. | `stdio` |
@@ -173,7 +177,7 @@ All configuration is validated at startup via Zod schemas in `src/config/server-
 | `MCP_HTTP_ENDPOINT_PATH` | HTTP endpoint path. | `/mcp` |
 | `MCP_AUTH_MODE` | Auth mode: `none`, `jwt`, or `oauth`. | `none` |
 | `MCP_LOG_LEVEL` | Log level (`debug`, `info`, `warning`, `error`, etc.). | `info` |
-| `LOGS_DIR` | Directory for log files (Node.js only). | `<project-root>/logs` |
+| `LOGS_DIR` | Directory for log files (Node.js only). A relative path resolves against the application root, which for an installed server is the server package's own directory. | `<app-root>/logs` |
 | `LOG_TOOL_FAILURE_PAYLOADS` | Log each failed tool call's arguments and result, redacted by key name and capped at `LOG_TOOL_FAILURE_PAYLOAD_MAX_BYTES` (default `16384`). A secret inside a free-form value is not redacted. | `false` |
 | `OTEL_ENABLED` | Enable OpenTelemetry instrumentation. | `false` |
 
