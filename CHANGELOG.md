@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.6.1](changelog/0.6.x/0.6.1.md) — 2026-11-29
+
+biorxiv_list_recent reads funder listings from the funder endpoint and takes a limit, biorxiv_search_preprints serves up to 400 rows a page, and per-server listing failures carry retry fields.
+
 ## [0.6.0](changelog/0.6.x/0.6.0.md) — 2026-11-21 · ⚠️ Breaking
 
 Search handles citation-form author names and final pages, and DOI lookups suggest recovery after a confirmed miss.

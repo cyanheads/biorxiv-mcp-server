@@ -1,6 +1,6 @@
 # biorxiv-mcp-server - Directory Structure
 
-Generated on: 2026-11-21 18:04:47
+Generated on: 2026-11-29 20:03:29
 
 ```text
 biorxiv-mcp-server/
@@ -154,15 +154,18 @@ biorxiv-mcp-server/
 │   │   ├── resources/
 │   │   │   └── definitions/
 │   │   └── tools/
-│   │       └── definitions/
-│   │           ├── biorxiv-get-fulltext.tool.ts
-│   │           ├── biorxiv-get-preprint.tool.ts
-│   │           ├── biorxiv-get-published-version.tool.ts
-│   │           ├── biorxiv-list-categories.tool.ts
-│   │           ├── biorxiv-list-published-versions.tool.ts
-│   │           ├── biorxiv-list-recent.tool.ts
-│   │           ├── biorxiv-search-preprints.tool.ts
-│   │           └── index.ts
+│   │       ├── definitions/
+│   │       │   ├── biorxiv-get-fulltext.tool.ts
+│   │       │   ├── biorxiv-get-preprint.tool.ts
+│   │       │   ├── biorxiv-get-published-version.tool.ts
+│   │       │   ├── biorxiv-list-categories.tool.ts
+│   │       │   ├── biorxiv-list-published-versions.tool.ts
+│   │       │   ├── biorxiv-list-recent.tool.ts
+│   │       │   ├── biorxiv-search-preprints.tool.ts
+│   │       │   └── index.ts
+│   │       └── utils/
+│   │           ├── limit-clamp.ts
+│   │           └── server-failure.ts
 │   ├── services/
 │   │   ├── biorxiv/
 │   │   │   ├── biorxiv-service.ts
@@ -171,6 +174,7 @@ biorxiv-mcp-server/
 │   │   │   └── biorxiv-fulltext-service.ts
 │   │   ├── europe-pmc/
 │   │   │   ├── europe-pmc-service.ts
+│   │   │   ├── normalize-author.ts
 │   │   │   ├── query-syntax-hint.ts
 │   │   │   └── types.ts
 │   │   ├── shared.ts
@@ -210,9 +214,13 @@ biorxiv-mcp-server/
 │   │   ├── europe-pmc/
 │   │   │   ├── europe-pmc-service.empty-body.test.ts
 │   │   │   ├── europe-pmc-service.test.ts
+│   │   │   ├── normalize-author.test.ts
 │   │   │   └── query-syntax-hint.test.ts
 │   │   └── shared.test.ts
 │   └── tools/
+│       ├── utils/
+│       │   ├── limit-clamp.test.ts
+│       │   └── server-failure.test.ts
 │       ├── biorxiv-get-fulltext.tool.test.ts
 │       ├── biorxiv-get-fulltext.word-count.test.ts
 │       ├── biorxiv-get-preprint.tool.test.ts
@@ -227,8 +235,10 @@ biorxiv-mcp-server/
 │       ├── biorxiv-search-preprints.fallback-abstract.test.ts
 │       ├── biorxiv-search-preprints.rate-limit.test.ts
 │       ├── biorxiv-search-preprints.tool.test.ts
+│       ├── biorxiv-search-preprints.upstream-failure.test.ts
 │       ├── doi-input.test.ts
 │       ├── funder-awards.test.ts
+│       ├── incomplete-answer.test.ts
 │       └── multi-slash-doi.test.ts
 ├── .dockerignore
 ├── .env.example
