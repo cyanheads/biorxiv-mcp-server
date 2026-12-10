@@ -232,7 +232,7 @@ export const biorxivSearchPreprintsTool = tool('biorxiv_search_preprints', {
         .string()
         .optional()
         .describe(
-          'Author name to filter by, mapped to a EuropePMC AUTH:"…" field query and ANDed with the keyword query. Citation forms such as "Doudna, J. A.", "Doudna, J A", and "Doudna, Jennifer" are normalized. Plain forms such as "Jennifer Doudna" and "Doudna JA" are accepted. Double quotes are stripped. Optional when query is provided.',
+          'Author name to filter by, mapped to a EuropePMC AUTH:"…" field query and ANDed with the keyword query. Citation forms such as "Doudna, J. A.", "Doudna J A", "De Paepe, AL", and "Doudna, Jennifer" are normalized. "Doudna, Jennifer A" keeps the middle initial as "Doudna Jennifer A.". Plain forms such as "Jennifer Doudna" and "Doudna JA" are accepted. Double quotes are stripped. Optional when query is provided.',
         ),
       server: z
         .enum(['biorxiv', 'medrxiv', 'both'])

@@ -545,7 +545,6 @@ describe('EuropePmcService', () => {
       ['O’Brien, K. R.', 'O’Brien KR'],
       ['García-López, Á.', 'García-López Á'],
       ['de la Cruz J.', 'de la Cruz J.'],
-      ['Doudna, Jennifer A.', 'Doudna, Jennifer A.'],
       ['MGNet Investigators', 'MGNet Investigators'],
       ['Genome Consortium, Europe', 'Genome Consortium, Europe'],
       ['Research Group, Inc.', 'Research Group, Inc.'],
@@ -562,6 +561,7 @@ describe('EuropePmcService', () => {
      */
     it.each([
       ['Bucher, G', 'Bucher G'],
+      ['Doudna, Jennifer A.', 'Doudna Jennifer A.'],
       ['di Floriano, J', 'di Floriano J'],
       ['De Paepe, A L', 'De Paepe AL'],
       ['Jegga, A. G', 'Jegga AG'],
