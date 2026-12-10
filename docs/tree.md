@@ -1,6 +1,6 @@
 # biorxiv-mcp-server - Directory Structure
 
-Generated on: 2026-11-29 20:03:29
+Generated on: 2026-12-10 09:32:20
 
 ```text
 biorxiv-mcp-server/
@@ -177,6 +177,7 @@ biorxiv-mcp-server/
 │   │   │   ├── normalize-author.ts
 │   │   │   ├── query-syntax-hint.ts
 │   │   │   └── types.ts
+│   │   ├── resolve-early-doi.ts
 │   │   ├── shared.ts
 │   │   └── upstream-text-tables.ts
 │   └── index.ts
