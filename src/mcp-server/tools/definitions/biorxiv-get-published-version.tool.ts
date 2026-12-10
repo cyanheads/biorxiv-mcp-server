@@ -35,10 +35,11 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, type McpError } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, type McpError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { getBiorxivApiService } from '@/services/biorxiv/biorxiv-service.js';
-import type { BiorxivServer } from '@/services/biorxiv/types.js';
+import type { BiorxivServer, PreprintRevision } from '@/services/biorxiv/types.js';
+import { EARLY_DOI_RECOVERY, resolveEarlyDoi } from '@/services/resolve-early-doi.js';
 import {
   BIORXIV_DOI_PREFIXES,
   describeWait,
@@ -46,8 +47,8 @@ import {
   findRateLimit,
   firstHit,
   type LegOutcome,
-  normalizeDoi,
   notFoundHint,
+  parseDoiReference,
   startCallDeadline,
 } from '@/services/shared.js';
 
@@ -65,7 +66,7 @@ export const biorxivGetPublishedVersionTool = tool('biorxiv_get_published_versio
     doi: z
       .string()
       .describe(
-        'DOI to resolve: a preprint DOI (e.g. 10.1101/2024.01.15.575123 or 10.64898/2026.05.07.723463) or a journal article DOI (e.g. 10.1016/j.cell.2020.01.001). A doi.org or biorxiv.org/medrxiv.org article URL or a doi: prefix is accepted and stripped to the bare DOI, as is a vN, .full, or .pdf suffix; a journal DOI keeps its own components (10.7554/eLife.55185.sa1 is not 10.7554/eLife.55185). Cold Spring Harbor Laboratory Press journal DOIs (10.1101/gr.…, 10.1101/gad.…, 10.1101/lm.…) share the preprint prefix and cannot be resolved by DOI.',
+        'Preprint DOI (e.g. 10.1101/2024.01.15.575123 or 10.64898/2026.05.07.723463), journal DOI (e.g. 10.1016/j.cell.2020.01.001), doi.org URL, or publisher article link, including dated early PDF URLs. Accepts doi: labels and vN, .full, or .pdf suffixes. Preserves journal components such as .sa1 in 10.7554/eLife.55185.sa1. Cold Spring Harbor Laboratory Press journal DOIs (10.1101/gr.…, 10.1101/gad.…, 10.1101/lm.…) share a preprint prefix and cannot be resolved by DOI.',
       ),
     server: z
       .enum(['biorxiv', 'medrxiv', 'both'])
@@ -131,7 +132,7 @@ export const biorxivGetPublishedVersionTool = tool('biorxiv_get_published_versio
       code: JsonRpcErrorCode.NotFound,
       when: 'No attempted server holds the preprint, neither the crosswalk nor its preprint record lists a journal version, or the crosswalk links no preprint to the journal DOI given.',
       recovery:
-        'Confirm the DOI with biorxiv_get_preprint, or check again later if no journal version is recorded for this preprint yet; for a journal DOI, search for its preprint by title with biorxiv_search_preprints.',
+        'Check again later if the preprint has no recorded journal version. If the DOI did not resolve, confirm it with biorxiv_get_preprint or search for the preprint by title with biorxiv_search_preprints.',
     },
     {
       reason: 'invalid_doi_format',
@@ -164,16 +165,53 @@ export const biorxivGetPublishedVersionTool = tool('biorxiv_get_published_versio
       server: input.server,
     });
 
-    const doi = normalizeDoi(input.doi)?.doi;
-    if (!doi) {
+    const reference = parseDoiReference(input.doi);
+    if (!reference) {
       throw ctx.fail('invalid_doi_format', `Invalid DOI format: ${input.doi}`);
     }
 
     const service = getBiorxivApiService();
     // One budget for all three lookups below, which run one after another.
     const deadline = startCallDeadline();
-    const servers: BiorxivServer[] =
+    let servers: BiorxivServer[] =
       input.server === 'both' ? ['biorxiv', 'medrxiv'] : [input.server];
+    let doi: string;
+    let knownRevisions: PreprintRevision[] | undefined;
+    if (reference.kind === 'early') {
+      let resolved: Awaited<ReturnType<typeof resolveEarlyDoi>>;
+      try {
+        resolved = await resolveEarlyDoi(reference, input.server, service, deadline, ctx);
+      } catch (err) {
+        ctx.signal.throwIfAborted();
+        const limit = findRateLimit([err]);
+        if (limit) {
+          throw ctx.fail('rate_limited', 'The early URL lookup was rate-limited.', {
+            ...limit,
+            recovery: {
+              hint: `Wait ${describeWait(limit.retryAfter)} before retrying the early URL lookup.`,
+            },
+          });
+        }
+        throw ctx.fail(
+          'upstream_unavailable',
+          'The early URL could not be resolved.',
+          {
+            recovery: { hint: EARLY_DOI_RECOVERY },
+          },
+          { cause: err },
+        );
+      }
+      if (resolved.kind === 'not_found') {
+        throw ctx.fail('doi_not_found', `No matching preprint for ${input.doi}.`, {
+          recovery: { hint: resolved.hint },
+        });
+      }
+      doi = resolved.doi;
+      knownRevisions = resolved.revisions;
+      servers = [reference.server];
+    } else {
+      doi = reference.doi;
+    }
 
     /**
      * "Not published" and "not found" are claims about what the servers
@@ -221,10 +259,13 @@ export const biorxivGetPublishedVersionTool = tool('biorxiv_get_published_versio
     // and journal DOIs directly. The record lives on the server holding the
     // preprint, so the step ends the moment that server answers with it.
     const crosswalk = await firstHit(
-      servers.map(
-        (server) => (signal: AbortSignal) =>
-          service.getPublishedVersion(doi, server, deadline, ctx, signal),
-      ),
+      servers.map((server) => async (signal: AbortSignal) => {
+        const found = await service.getPublishedVersion(doi, server, deadline, ctx, signal);
+        if (reference.kind === 'early' && found && found.preprintDoi !== doi) {
+          throw serviceUnavailable('The crosswalk returned a different preprint DOI.');
+        }
+        return found;
+      }),
       (record) => record !== undefined,
       ctx.signal,
     );
@@ -261,13 +302,16 @@ export const biorxivGetPublishedVersionTool = tool('biorxiv_get_published_versio
     // every 10.64898/ DOI — the path form never parses one. The preprint's own
     // /details record names its journal DOI whichever prefix it carries; it too
     // lives on one server, so the step ends the moment that server answers.
-    const details = await firstHit(
-      servers.map(
-        (server) => (signal: AbortSignal) => service.getDetails(doi, server, deadline, ctx, signal),
-      ),
-      (revisions) => revisions.length > 0,
-      ctx.signal,
-    );
+    const details = knownRevisions
+      ? { hit: { leg: 0, value: knownRevisions }, outcomes: [] }
+      : await firstHit(
+          servers.map(
+            (server) => (signal: AbortSignal) =>
+              service.getDetails(doi, server, deadline, ctx, signal),
+          ),
+          (revisions) => revisions.length > 0,
+          ctx.signal,
+        );
     ctx.signal.throwIfAborted();
     const held = details.hit;
     if (!held) {
@@ -290,6 +334,12 @@ export const biorxivGetPublishedVersionTool = tool('biorxiv_get_published_versio
     }
     const server = servers[held.leg] as BiorxivServer;
     const revisions = held.value;
+    if (reference.kind === 'early' && revisions.some((revision) => revision.doi !== doi)) {
+      throw ctx.fail(
+        'upstream_unavailable',
+        'The metadata response did not confirm the canonical DOI.',
+      );
+    }
     const publishedDoi = revisions.findLast((r) => r.publishedJournalDoi)?.publishedJournalDoi;
     if (!publishedDoi) {
       throw ctx.fail(
@@ -299,10 +349,7 @@ export const biorxivGetPublishedVersionTool = tool('biorxiv_get_published_versio
           doi,
           servers,
           recovery: {
-            hint: notFoundHint(
-              servers,
-              'No journal version is recorded for this preprint yet — confirm the DOI with biorxiv_get_preprint, or check again later.',
-            ),
+            hint: 'No journal version is recorded for this preprint. Check again later.',
           },
         },
       );

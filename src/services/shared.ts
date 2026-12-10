@@ -15,6 +15,7 @@
 import { McpError, timeout } from '@cyanheads/mcp-ts-core/errors';
 import { type RetryAttempt, type RetryOptions, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import packageJson from '../../package.json' with { type: 'json' };
+import type { BiorxivServer } from './biorxiv/types.js';
 import {
   BRACE_PLACEHOLDERS,
   BRACKET_PLACEHOLDERS,
@@ -131,6 +132,56 @@ const DOTTED_REVISION = /^v(\d+)$/i;
 
 /** `10.` + a registrant code of four or more digits + `/` + a non-empty suffix. */
 const BARE_DOI = /^10\.\d{4,}\/\S+$/;
+
+/** Manuscript IDs use a dated numeric form or a legacy numeric article number. */
+const MANUSCRIPT_ID = /^(?:\d{4}\.\d{2}\.\d{2}\.)?\d{6,8}$/;
+const MANUSCRIPT_SUFFIX = /^((?:\d{4}\.\d{2}\.\d{2}\.)?\d{6,8})(v\d+)?(\..+)$/i;
+const EARLY_ARTICLE =
+  /^(?:https?:\/\/)?(?:www\.)?(biorxiv|medrxiv)\.org\/content\/(biorxiv|medrxiv)\/early\/(\d{4})\/(\d{2})\/(\d{2})\/([^/\s]+)$/i;
+
+/** A dated article path before the publisher establishes its DOI and revision. */
+export interface EarlyArticleDoi {
+  manuscriptId: string;
+  path: string;
+  server: BiorxivServer;
+  version?: string;
+}
+
+/** Parse a DOI or a publisher early article URL. The latter still requires resolution. */
+export function parseDoiReference(
+  input: string,
+): ({ kind: 'doi' } & NormalizedDoi) | ({ kind: 'early' } & EarlyArticleDoi) | undefined {
+  const doi = normalizeDoi(input);
+  if (doi) return { kind: 'doi', ...doi };
+
+  const match = EARLY_ARTICLE.exec(
+    input.trim().replace(URL_QUERY_AND_FRAGMENT, '').replace(/\/$/, ''),
+  );
+  if (!match) return;
+  const [, host, server, year, month, day, identifier] = match;
+  if (
+    host?.toLowerCase() !== server?.toLowerCase() ||
+    !isValidCalendarDate(`${year}-${month}-${day}`)
+  ) {
+    return;
+  }
+  const prefix = BIORXIV_DOI_PREFIXES[0];
+  const normalized = normalizeDoi(`${prefix}${identifier}`);
+  const manuscriptId = normalized?.doi.slice(prefix.length);
+  if (!normalized || manuscriptId === undefined || !MANUSCRIPT_ID.test(manuscriptId)) return;
+  if (normalized.version !== undefined) {
+    const version = Number(normalized.version);
+    if (!Number.isSafeInteger(version) || version < 1) return;
+  }
+  const publisher = host?.toLowerCase() === 'biorxiv' ? 'biorxiv' : 'medrxiv';
+  return {
+    kind: 'early',
+    server: publisher,
+    path: `/content/${publisher}/early/${year}/${month}/${day}/${manuscriptId}`,
+    manuscriptId,
+    ...(normalized.version === undefined ? {} : { version: normalized.version }),
+  };
+}
 
 /**
  * Reduce a pasted preprint or journal reference to its bare DOI. Accepts the bare DOI
@@ -612,7 +663,22 @@ export function notFoundHint(servers: readonly string[], hint: string): string {
 
 /** Recovery after an empty details lookup. A DOI prefix alone cannot establish journal affiliation. */
 export function detailsNotFoundHint(doi: string, servers: readonly string[], hint: string): string {
-  if (BIORXIV_DOI_PREFIXES.some((prefix) => doi.startsWith(prefix))) {
+  const prefix = BIORXIV_DOI_PREFIXES.find((candidate) => doi.startsWith(candidate));
+  if (prefix) {
+    const suffix = MANUSCRIPT_SUFFIX.exec(doi.slice(prefix.length));
+    if (suffix?.[3]) {
+      const [, manuscriptId, attachedVersion, tail] = suffix;
+      const parts = tail.slice(1).toLowerCase().split('.');
+      const revisions =
+        (attachedVersion ? 1 : 0) + parts.filter((part) => DOTTED_REVISION.test(part)).length;
+      if (
+        revisions <= 1 &&
+        parts.some((part) => !PREPRINT_PAGE_SUFFIXES.has(part) && !DOTTED_REVISION.test(part))
+      ) {
+        const advice = `Kept the unrecognized suffix ${JSON.stringify(tail)} after ${prefix}${manuscriptId}${attachedVersion ?? ''}. If it was pasted by mistake, try the DOI without it.`;
+        return notFoundHint(servers, hint ? `${hint} ${advice}` : advice);
+      }
+    }
     return notFoundHint(servers, hint);
   }
 

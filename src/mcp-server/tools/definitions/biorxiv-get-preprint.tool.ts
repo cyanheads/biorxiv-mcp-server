@@ -1,13 +1,12 @@
 /**
  * @fileoverview biorxiv_get_preprint tool — fetches full metadata, abstract,
  * all revision history, and published-journal DOI for one or more preprints
- * by DOI. Each input is reduced to its bare DOI first (normalizeDoi strips
- * resolver and article URLs, `doi:`, and version / `.full` suffixes), and each
- * DOI call returns all revisions in a single response. Every entry is
+ * by DOI. Parse bare DOIs, pasted forms, and dated early article URLs.
+ * Each resolved preprint returns all revisions in a single response. Every entry is
  * classified before any request: an unparseable one goes to failed[], a repeat
- * of a DOI already seen is dropped, and only the first 10 distinct DOIs are
+ * of a reference already seen is dropped, and only the first 10 distinct references are
  * looked up — the rest are returned in unprocessed[], never fetched, so a call
- * stays one parallel round under the call's single deadline. When
+ * stays bounded under the call's single deadline. When
  * server="both", each DOI fans out across bioRxiv and medRxiv in parallel and
  * settles the moment the server holding it answers, cutting the other lookup
  * short; per-DOI failures are reported in failed[] rather than aborting the batch.
@@ -25,13 +24,14 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getBiorxivApiService } from '@/services/biorxiv/biorxiv-service.js';
 import type { BiorxivServer, PreprintRevision } from '@/services/biorxiv/types.js';
+import { EARLY_DOI_RECOVERY, resolveEarlyDoi } from '@/services/resolve-early-doi.js';
 import {
   describeWait,
   detailsNotFoundHint,
   escapeMarkdown,
   findRateLimit,
   firstHit,
-  normalizeDoi,
+  parseDoiReference,
   startCallDeadline,
 } from '@/services/shared.js';
 
@@ -94,7 +94,7 @@ const RevisionSchema = z.object({
     .string()
     .optional()
     .describe(
-      "The preprint's current abstract, present on the latest revision only: api.biorxiv.org keeps one abstract per preprint and repeats it on every revision. For an earlier revision's own abstract, read that revision with biorxiv_get_fulltext and its version input; medRxiv blocks its article pages to some hosts, and there that request fails as fulltext_unavailable.",
+      "The preprint's current abstract, present on the latest revision only: api.biorxiv.org keeps one abstract per preprint and repeats it on every revision. For an earlier revision's own abstract, use biorxiv_get_fulltext with its version input. If HTML is refused, the tool can also read the revision's publisher JATS XML.",
     ),
   awards: z
     .array(z.string().describe('One award value as upstream records it.'))
@@ -108,7 +108,7 @@ const RevisionSchema = z.object({
     .describe('Server the revision was found on — accepted as the server input of every tool.'),
 });
 
-/** Distinct DOIs one call looks up; the rest are returned in `unprocessed`. */
+/** Distinct references one call looks up; the rest are returned in `unprocessed`. */
 const MAX_LOOKUPS = 10;
 
 /** Entries a batch-level error message names before counting the rest. */
@@ -124,7 +124,7 @@ function echoEntries(entries: readonly string[]): string {
 export const biorxivGetPreprintTool = tool('biorxiv_get_preprint', {
   title: 'Get Preprint by DOI',
   description:
-    'Fetch full metadata, the abstract, all revision history, JATS XML full-text links, and published-journal DOI for one or more preprints by DOI. Each DOI returns all revisions in one response, with the abstract on the latest revision only — the API keeps one abstract per preprint. Each call looks up the first 10 distinct DOIs and returns the rest, never looked up, in unprocessed[] — pass that list as dois in another call to continue; a repeated DOI is looked up once and an unparseable entry is reported in failed[], so neither counts toward the 10. When server="both" (default), each DOI is checked against both bioRxiv and medRxiv; the response includes which server the preprint was found on. Failed lookups are reported per-DOI in failed[] rather than aborting the batch, each carrying a reason (not_found, invalid_doi_format, upstream_unavailable, rate_limited) and a retryable flag; a rate_limited entry also carries the wait in seconds the origin asked for. preprints[], failed[], and unprocessed[] follow input order. DOIs must match the pattern 10.NNNN/…; a doi.org or article URL, a doi: label, and a trailing vN / .full suffix are stripped first, and results report the bare DOI.',
+    'Fetch metadata, all revisions, JATS XML links, and the published journal DOI for bioRxiv or medRxiv preprints. The API supplies the abstract for the latest revision only. Accepts DOIs of the form 10.NNNN/… and publisher article links, including dated early PDF URLs. Checks the first 10 distinct valid references and returns the rest in unprocessed[] for the next call. Unparseable entries go to failed[]. Successful references to the same DOI share one result. With server="both" (default), checks both servers for a bare DOI and uses the named publisher for a dated early link. The revisions name the answering server. failed[] reports each unsuccessful reference with a reason and retryable flag. A rate-limited entry carries the requested wait when supplied. Results follow input order.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -133,13 +133,13 @@ export const biorxivGetPreprintTool = tool('biorxiv_get_preprint', {
         z
           .string()
           .describe(
-            'Preprint DOI (e.g. 10.1101/2024.01.15.575123 or 10.64898/2026.05.07.723463). A doi.org or biorxiv.org/medrxiv.org article URL, a doi: prefix, or a vN / .full suffix is accepted and stripped to the bare DOI; every revision is returned either way.',
+            'Preprint DOI (e.g. 10.1101/2024.01.15.575123 or 10.64898/2026.05.07.723463), doi.org URL, or publisher article link, including dated early PDF URLs. Accepts doi: labels, vN, and recognized page suffixes such as .full. Returns the bare DOI and all revisions.',
           ),
       )
       .min(1)
       .max(200)
       .describe(
-        'Preprint DOIs to look up, up to 200 entries. The first 10 distinct DOIs are looked up; the rest are returned in unprocessed.',
+        'Up to 200 preprint references. Looks up the first 10 distinct valid references and returns the rest in unprocessed.',
       ),
     server: z
       .enum(['biorxiv', 'medrxiv', 'both'])
@@ -171,7 +171,7 @@ export const biorxivGetPreprintTool = tool('biorxiv_get_preprint', {
             doi: z
               .string()
               .describe(
-                'DOI that failed to resolve — in bare form, or exactly as sent for invalid_doi_format.',
+                'Failed reference, as a bare DOI or as sent for dated early URLs and invalid input.',
               ),
             error: z.string().describe('Error description.'),
             reason: z
@@ -195,9 +195,9 @@ export const biorxivGetPreprintTool = tool('biorxiv_get_preprint', {
       )
       .describe('DOIs that could not be resolved, with per-DOI error details.'),
     unprocessed: z
-      .array(z.string().describe('A bare DOI that was not looked up.'))
+      .array(z.string().describe('A bare DOI or dated early URL that was not looked up.'))
       .describe(
-        'Valid, distinct DOIs past the first 10, in input order — not looked up, so neither found nor failed. Pass this list as dois in another call to continue. Empty when every DOI was looked up.',
+        'Distinct valid references after the first 10, in input order. These were skipped. Pass them as dois in another call to continue. An empty list means every distinct valid reference was checked.',
       ),
   }),
 
@@ -277,6 +277,8 @@ export const biorxivGetPreprintTool = tool('biorxiv_get_preprint', {
     // Raw rejection values across every DOI, kept so the batch-level throw can
     // classify the failure the same way the per-DOI entries were classified.
     const rejectionErrors: unknown[] = [];
+    const earlyMissHints = new Map<string, string>();
+    let earlyLookupRateLimited = false;
     const servers: BiorxivServer[] =
       input.server === 'both' ? ['biorxiv', 'medrxiv'] : [input.server];
 
@@ -284,16 +286,57 @@ export const biorxivGetPreprintTool = tool('biorxiv_get_preprint', {
     // A DOI lives on one server, so the lookup ends the moment that server returns
     // its revisions and the other leg is cut short — a stalled server that does
     // not hold the DOI never holds up a DOI the other server found.
-    const lookUp = async (doi: string): Promise<PreprintResult | FailedResult> => {
+    const lookUp = async (
+      reference: NonNullable<ReturnType<typeof parseDoiReference>>,
+      raw: string,
+    ): Promise<PreprintResult | FailedResult> => {
+      let doi: string;
+      let lookupServers = servers;
+      if (reference.kind === 'early') {
+        let resolved: Awaited<ReturnType<typeof resolveEarlyDoi>>;
+        try {
+          resolved = await resolveEarlyDoi(reference, input.server, service, deadline, ctx);
+        } catch (err) {
+          ctx.signal.throwIfAborted();
+          rejectionErrors.push(err);
+          const limit = findRateLimit([err]);
+          earlyLookupRateLimited ||= limit !== undefined;
+          return {
+            doi: raw,
+            error: limit
+              ? 'The early URL lookup was rate-limited.'
+              : `The early URL could not be resolved. ${EARLY_DOI_RECOVERY}`,
+            reason: limit ? 'rate_limited' : 'upstream_unavailable',
+            retryable: true,
+            ...(limit?.retryAfter === undefined ? {} : { retryAfter: limit.retryAfter }),
+          };
+        }
+        if (resolved.kind === 'not_found') {
+          earlyMissHints.set(raw, resolved.hint);
+          return { doi: raw, error: resolved.hint, reason: 'not_found', retryable: false };
+        }
+        doi = resolved.doi;
+        if (resolved.revisions) return { doi, revisions: resolved.revisions };
+        lookupServers = [reference.server];
+      } else {
+        doi = reference.doi;
+      }
+      const reportedDoi = reference.kind === 'early' ? raw : doi;
       const { hit, outcomes } = await firstHit(
-        servers.map(
+        lookupServers.map(
           (server) => (signal: AbortSignal) =>
             service.getDetails(doi, server, deadline, ctx, signal),
         ),
         (revisions) => revisions.length > 0,
         ctx.signal,
       );
-      if (hit) return { doi, revisions: hit.value };
+      if (hit) {
+        if (reference.kind === 'early' && hit.value.some((row) => row.doi !== doi)) {
+          const error = 'The metadata response did not confirm the canonical DOI.';
+          return { doi: reportedDoi, error, reason: 'upstream_unavailable', retryable: true };
+        }
+        return { doi, revisions: hit.value };
+      }
 
       // No server held the DOI, so every lookup had answered or failed. "Not
       // found" is a claim about what the servers reported, so it requires every
@@ -301,7 +344,7 @@ export const biorxivGetPreprintTool = tool('biorxiv_get_preprint', {
       // unestablished and the DOI retryable.
       const rejections = outcomes.flatMap((r, i) =>
         r?.status === 'rejected'
-          ? [{ server: servers[i] as BiorxivServer, error: r.reason as unknown }]
+          ? [{ server: lookupServers[i] as BiorxivServer, error: r.reason as unknown }]
           : [],
       );
       if (rejections.length > 0) {
@@ -316,7 +359,7 @@ export const biorxivGetPreprintTool = tool('biorxiv_get_preprint', {
           )
           .join('; ');
         return {
-          doi,
+          doi: reportedDoi,
           error: `Lookup failed — ${detail}`,
           reason: rateLimit ? 'rate_limited' : 'upstream_unavailable',
           retryable: true,
@@ -325,12 +368,16 @@ export const biorxivGetPreprintTool = tool('biorxiv_get_preprint', {
       }
 
       const missing =
-        input.server === 'both'
+        lookupServers.length === 2
           ? 'Not found on bioRxiv or medRxiv.'
-          : `Not found on ${input.server}.`;
-      const hint = detailsNotFoundHint(doi, servers, '');
+          : `Not found on ${lookupServers[0]}.`;
+      const hint =
+        reference.kind === 'early'
+          ? EARLY_DOI_RECOVERY
+          : detailsNotFoundHint(doi, lookupServers, '');
+      if (reference.kind === 'early') earlyMissHints.set(raw, hint);
       return {
-        doi,
+        doi: reportedDoi,
         error: hint ? `${missing} ${hint}` : missing,
         reason: 'not_found',
         retryable: false,
@@ -345,19 +392,25 @@ export const biorxivGetPreprintTool = tool('biorxiv_get_preprint', {
     const entries: (FailedResult | Promise<PreprintResult | FailedResult>)[] = [];
     const seen = new Set<string>();
     const unprocessed: string[] = [];
+    let hasEarlyReference = false;
     for (const raw of input.dois) {
-      const doi = normalizeDoi(raw)?.doi;
-      if (!doi) {
+      const reference = parseDoiReference(raw);
+      if (!reference) {
         entries.push({
           doi: raw,
           error: `Invalid DOI format — must match 10.NNNN/… (e.g. 10.1101/… or 10.64898/…).`,
           reason: 'invalid_doi_format',
           retryable: false,
         });
-      } else if (!seen.has(doi)) {
-        seen.add(doi);
-        if (seen.size > MAX_LOOKUPS) unprocessed.push(doi);
-        else entries.push(lookUp(doi));
+      } else {
+        hasEarlyReference ||= reference.kind === 'early';
+        const key =
+          reference.kind === 'doi' ? reference.doi : `${reference.path}|${reference.version ?? ''}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (seen.size > MAX_LOOKUPS)
+          unprocessed.push(reference.kind === 'doi' ? reference.doi : raw);
+        else entries.push(lookUp(reference, raw));
       }
     }
 
@@ -368,10 +421,14 @@ export const biorxivGetPreprintTool = tool('biorxiv_get_preprint', {
     ctx.signal.throwIfAborted();
 
     const preprints: PreprintResult[] = [];
+    const resolvedDois = new Set<string>();
     const failed: FailedResult[] = [];
     for (const entry of settledEntries) {
-      if ('revisions' in entry) preprints.push(entry);
-      else failed.push(entry);
+      if ('revisions' in entry) {
+        if (resolvedDois.has(entry.doi)) continue;
+        resolvedDois.add(entry.doi);
+        preprints.push(entry);
+      } else failed.push(entry);
     }
 
     // A batch-level error speaks for every requested DOI, so it applies only when
@@ -395,7 +452,9 @@ export const biorxivGetPreprintTool = tool('biorxiv_get_preprint', {
           {
             ...(rateLimit.retryAfter !== undefined && { retryAfter: rateLimit.retryAfter }),
             recovery: {
-              hint: `Wait ${wait} before retrying — api.biorxiv.org is rate-limiting this host, and every preprint metadata tool queries the same origin.`,
+              hint: earlyLookupRateLimited
+                ? `Wait ${wait} before retrying the early URL lookup.`
+                : `Wait ${wait} before retrying — api.biorxiv.org is rate-limiting this host, and every preprint metadata tool queries the same origin.`,
             },
           },
         );
@@ -413,8 +472,11 @@ export const biorxivGetPreprintTool = tool('biorxiv_get_preprint', {
         failed.flatMap((f) => (f.reason === reason ? [f.doi] : []));
       const invalid = dois('invalid_doi_format');
       const missing = dois('not_found');
-      const advice = Map.groupBy(missing, (doi) =>
-        detailsNotFoundHint(doi, servers, 'Verify the DOI exists on bioRxiv or medRxiv.'),
+      const advice = Map.groupBy(
+        missing,
+        (doi) =>
+          earlyMissHints.get(doi) ??
+          detailsNotFoundHint(doi, servers, 'Verify the DOI exists on bioRxiv or medRxiv.'),
       );
       const recovery = [...advice]
         .map(([hint, group]) => (advice.size === 1 ? hint : `For ${group.join(', ')} — ${hint}`))
@@ -429,14 +491,16 @@ export const biorxivGetPreprintTool = tool('biorxiv_get_preprint', {
     if (unprocessed.length > 0) {
       // The remainder recipe alone never retries a lookup that failed transiently.
       const retryable = failed.filter((f) => f.retryable).length;
+      const singular = hasEarlyReference ? 'reference' : 'DOI';
+      const plural = hasEarlyReference ? 'references' : 'DOIs';
       const retry =
         retryable === 0
           ? ''
-          : ` ${retryable} failed[] ${retryable === 1 ? 'entry is retryable — include its DOI' : 'entries are retryable — include their DOIs'} in a later call, after any retryAfter wait.`;
+          : ` ${retryable} failed[] ${retryable === 1 ? `entry is retryable — include its ${singular}` : `entries are retryable — include their ${plural}`} in a later call, after any retryAfter wait.`;
       ctx.enrich.truncated({
         shown: MAX_LOOKUPS,
         cap: MAX_LOOKUPS,
-        guidance: `Looked up the first ${MAX_LOOKUPS} distinct DOIs; ${unprocessed.length} more ${unprocessed.length === 1 ? 'is' : 'are'} in unprocessed — pass unprocessed as dois in another call to continue.${retry}`,
+        guidance: `Looked up the first ${MAX_LOOKUPS} distinct ${plural}; ${unprocessed.length} more ${unprocessed.length === 1 ? 'is' : 'are'} in unprocessed — pass unprocessed as dois in another call to continue.${retry}`,
       });
     }
 

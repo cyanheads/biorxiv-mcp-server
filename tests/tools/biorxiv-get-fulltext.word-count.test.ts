@@ -19,26 +19,50 @@ import {
 import { htmlExtractor } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { biorxivGetFulltextTool } from '@/mcp-server/tools/definitions/biorxiv-get-fulltext.tool.js';
-import { initBiorxivFullTextService } from '@/services/biorxiv-fulltext/biorxiv-fulltext-service.js';
+import {
+  getBiorxivFullTextService,
+  initBiorxivFullTextService,
+} from '@/services/biorxiv-fulltext/biorxiv-fulltext-service.js';
+import { startCallDeadline } from '@/services/shared.js';
 
 const WEB_BASE = 'https://www.medrxiv.org';
 const DOI = '10.64898/2026.05.05.26351600';
+const JATS_PATH = `/content/early/2026/05/06/${DOI.split('/')[1]}.source.xml`;
+const JATS_URL = `${WEB_BASE}${JATS_PATH}`;
+const JATS_MOVED = JATS_PATH.replace('/content/', '/content/medrxiv/');
+const JATS_V2 = JATS_URL.replace('/05/06/', '/05/20/');
+const HTML_URL = `${WEB_BASE}/content/${DOI}v1.full`;
+let medrxivWebBaseUrl = WEB_BASE;
+const numberedRevisions = [
+  { doi: DOI, version: '1', server: 'medrxiv', jatsxmlUrl: JATS_URL },
+  { doi: DOI, version: '2', server: 'medrxiv', jatsxmlUrl: JATS_V2 },
+];
+let medrxivRevisions: (Omit<(typeof numberedRevisions)[number], 'version'> & {
+  version?: string;
+})[] = numberedRevisions;
+const JATS_ARTICLE = `<article xmlns:xlink="http://www.w3.org/1999/xlink">
+  <front><article-meta><title-group><article-title>Urban tree inventories</article-title></title-group></article-meta></front>
+  <body><sec><title>Survey findings</title><p>Tree counts varied by park.</p>
+    <sec><title>Neighborhood parks</title><p>Several parks had mature oaks.</p>
+      <table-wrap><label>Table 1</label><caption><p>Oak counts</p></caption><graphic xlink:href="trees.tif"/></table-wrap>
+      <table-wrap><label>Table 2</label><caption><p>Park count</p></caption><table><tr><td>14</td></tr></table></table-wrap>
+    </sec>
+  </sec></body>
+</article>`;
 
 vi.mock('@/config/server-config.js', () => ({
   getServerConfig: () => ({
     apiBaseUrl: 'https://api.biorxiv.org',
     europePmcBaseUrl: 'https://www.ebi.ac.uk/europepmc/webservices/rest',
     biorxivWebBaseUrl: 'https://www.biorxiv.org',
-    medrxivWebBaseUrl: 'https://www.medrxiv.org',
+    medrxivWebBaseUrl,
   }),
 }));
 
 vi.mock('@/services/biorxiv/biorxiv-service.js', () => ({
   getBiorxivApiService: () => ({
     getDetails: (_doi: string, server: string) =>
-      Promise.resolve(
-        server === 'medrxiv' ? [{ doi: '10.64898/2026.05.05.26351600', version: '1', server }] : [],
-      ),
+      Promise.resolve(server === 'medrxiv' ? medrxivRevisions : []),
   }),
 }));
 
@@ -113,6 +137,8 @@ const tokens = (text: string): number => text.split(/\s+/).filter(Boolean).lengt
 // The real extractor is CPU-bound: this file's slowest test has taken 8.0 s under machine load.
 describe('biorxiv_get_fulltext wordCount', { timeout: 30_000 }, () => {
   beforeEach(() => {
+    medrxivWebBaseUrl = WEB_BASE;
+    medrxivRevisions = numberedRevisions;
     http.reset();
     http.install();
     initBiorxivFullTextService({} as AppConfig, {} as StorageService);
@@ -129,8 +155,269 @@ describe('biorxiv_get_fulltext wordCount', { timeout: 30_000 }, () => {
     const result = await biorxivGetFulltextTool.handler(input, ctx);
 
     expect(result.hasMore).toBe(false);
+    expect(result.contentFormat).toBe('html-markdown');
     expect(result.wordCount).toBe(tokens(result.content));
     expect(result.content).toContain('Macrophages drive limb regeneration.');
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('extracts nested JATS sections and caches the same source across paged chunks', async () => {
+    http.route({ match: HTML_URL, respond: () => new Response(null, { status: 403 }) });
+    http.route({
+      match: JATS_URL,
+      respond: () => new Response(null, { status: 301, headers: { location: JATS_MOVED } }),
+    });
+    http.route({ match: `${WEB_BASE}${JATS_MOVED}`, respond: () => new Response(JATS_ARTICLE) });
+    const ctx = createMockContext({ errors: biorxivGetFulltextTool.errors });
+    const call = (offset: number, limit: number) =>
+      biorxivGetFulltextTool.handler(
+        biorxivGetFulltextTool.input.parse({ doi: DOI, version: 1, offset, limit }),
+        ctx,
+      );
+    const first = await call(0, 58);
+    const rest = await call(first.length, 20000);
+    expect(first).toMatchObject({
+      contentFormat: 'jats-markdown',
+      sourceUrl: JATS_URL,
+      hasMore: true,
+      length: 58,
+    });
+    expect(rest).toMatchObject({
+      contentFormat: 'jats-markdown',
+      sourceUrl: JATS_URL,
+      hasMore: false,
+      remainingChars: 0,
+    });
+    expect(rest).not.toHaveProperty('omittedTables');
+    const content = first.content + rest.content;
+    expect(content).toContain('Neighborhood parks');
+    expect(content).toContain('Several parks had mature oaks.');
+    expect(content).toContain('graphic-only');
+    expect(content).toContain('14');
+    expect(first.totalChars).toBe(content.length);
+    expect(rest.wordCount).toBe(tokens(content));
+    expect(http.calls).toHaveLength(3);
+    await expect(call(first.totalChars, 1)).rejects.toMatchObject({
+      data: { reason: 'offset_out_of_range' },
+    });
+    const text = biorxivGetFulltextTool.format!(rest)
+      .map((block) => (block.type === 'text' ? block.text : ''))
+      .join('\n');
+    expect(text).toContain('**Format:** jats-markdown');
+    expect(text).toContain(JATS_URL);
+    expect(text).toContain(rest.content);
+    expect(text).not.toContain('rendered HTML');
+  });
+
+  it('uses the latest revision’s publisher XML after a successful status carries a challenge', async () => {
+    http.route({
+      match: `${WEB_BASE}/content/${DOI}v2.full`,
+      respond: () => new Response('<title>Just a moment...</title>'),
+    });
+    http.route({ match: JATS_V2, respond: () => new Response(JATS_ARTICLE) });
+    const reply = await runToolContract(biorxivGetFulltextTool, { doi: DOI });
+    const structured = biorxivGetFulltextTool.output.parse(reply.structuredContent);
+    expect(structured).toMatchObject({
+      version: '2',
+      contentFormat: 'jats-markdown',
+      sourceUrl: JATS_V2,
+    });
+    const text = reply.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n');
+    expect(text).toContain(structured.content);
+    expect(text).toContain('**Format:** jats-markdown');
+    expect(text).toContain(JATS_V2);
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it('uses the numbered revision’s XML ahead of an unversioned details row', async () => {
+    medrxivRevisions = [{ doi: DOI, server: 'medrxiv', jatsxmlUrl: JATS_V2 }, ...numberedRevisions];
+    http.route({ match: HTML_URL, respond: () => new Response(null, { status: 403 }) });
+    http.route({ match: JATS_URL, respond: () => new Response(JATS_ARTICLE) });
+    http.route({
+      match: JATS_V2,
+      respond: () =>
+        new Response(
+          JATS_ARTICLE.replace(
+            'Tree counts varied by park.',
+            'A later survey used aerial photographs.',
+          ),
+        ),
+    });
+    const reply = await runToolContract(biorxivGetFulltextTool, { doi: DOI, version: 1 });
+    const text = reply.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n');
+    expect(reply.structuredContent).toMatchObject({
+      sourceUrl: JATS_URL,
+      version: '1',
+      content: expect.stringContaining('Tree counts varied by park.'),
+    });
+    expect(text).toContain('Tree counts varied by park.');
+    expect(text).not.toContain('A later survey used aerial photographs.');
+  });
+
+  it.each([
+    ['unreadable', '<html>Publisher gateway page</html>'],
+    [
+      'front matter only',
+      '<article><front><article-meta><abstract><p>Abstract only.</p></abstract></article-meta></front></article>',
+    ],
+    ['invalid XML', '<article><body><p>Unclosed'],
+    [
+      'a different DOI',
+      '<article><front><article-meta><article-id pub-id-type="doi">10.1000/example</article-id></article-meta></front><body><p>Another article.</p></body></article>',
+    ],
+  ])('routes %s XML to metadata and retries on the next call', async (_label, xml) => {
+    http.route({ match: HTML_URL, respond: () => new Response(null, { status: 403 }) });
+    http.route({ match: JATS_URL, respond: () => new Response(xml) });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const reply = await runToolContract(biorxivGetFulltextTool, { doi: DOI, version: 1 });
+      expect(reply.isError).toBe(true);
+      const text = reply.content
+        .map((block) => (block.type === 'text' ? block.text : ''))
+        .join('\n');
+      expect(text).toContain('fulltext_unavailable');
+      expect(text).toContain('biorxiv_get_preprint');
+    }
+    expect(http.calls).toHaveLength(4);
+  });
+
+  it.each([
+    'https://www.biorxiv.org/content/unrelated.source.xml',
+    'http://127.0.0.1/data',
+    '//example.org/source.xml',
+    'https://user:password@www.medrxiv.org/article',
+  ])('refuses an unapproved redirect target', async (location) => {
+    http.route({ match: HTML_URL, respond: () => new Response(null, { status: 403 }) });
+    http.route({
+      match: JATS_URL,
+      respond: () => new Response(null, { status: 302, headers: { location } }),
+    });
+    const reply = await runToolContract(biorxivGetFulltextTool, { doi: DOI, version: 1 });
+    expect(reply.isError).toBe(true);
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it('does not fetch JATS for another HTML failure status', async () => {
+    http.route({ match: HTML_URL, respond: () => new Response(null, { status: 404 }) });
+    const reply = await runToolContract(biorxivGetFulltextTool, { doi: DOI, version: 1 });
+    expect(reply.isError).toBe(true);
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('accepts a configured mirror’s own XML links and same-origin redirects', async () => {
+    medrxivWebBaseUrl = 'https://mirror.example.test';
+    initBiorxivFullTextService({} as AppConfig, {} as StorageService);
+    http.route({
+      match: `${medrxivWebBaseUrl}/content/${DOI}v1.full`,
+      respond: () => new Response(null, { status: 403 }),
+    });
+    http.route({
+      match: `${medrxivWebBaseUrl}${JATS_PATH}`,
+      respond: () => new Response(null, { status: 308, headers: { location: JATS_MOVED } }),
+    });
+    http.route({
+      match: `${medrxivWebBaseUrl}${JATS_MOVED}`,
+      respond: () => new Response(JATS_ARTICLE),
+    });
+    const reply = await getBiorxivFullTextService().fetchFullText(
+      'medrxiv',
+      DOI,
+      '1',
+      startCallDeadline(),
+      createMockContext(),
+      JATS_PATH,
+    );
+    expect(reply).toMatchObject({
+      contentFormat: 'jats-markdown',
+      sourceUrl: `${medrxivWebBaseUrl}${JATS_PATH}`,
+    });
+    expect(http.calls).toHaveLength(3);
+  });
+
+  it('rejects a foreign origin supplied directly by the details record', async () => {
+    http.route({ match: HTML_URL, respond: () => new Response(null, { status: 403 }) });
+    const reply = await getBiorxivFullTextService().fetchFullText(
+      'medrxiv',
+      DOI,
+      '1',
+      startCallDeadline(),
+      createMockContext(),
+      'https://example.org/unrelated.xml',
+    );
+    expect(reply).toMatchObject({ kind: 'unavailable', reason: 'blocked' });
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('rethrows caller cancellation when a JATS exchange is under way', async () => {
+    http.route({ match: HTML_URL, respond: () => new Response(null, { status: 403 }) });
+    const caller = new AbortController();
+    const cancellation = new DOMException('Caller ended the request', 'AbortError');
+    let upstreamSawCancellation = false;
+    http.route({
+      match: JATS_URL,
+      respond: (request) => {
+        caller.abort(cancellation);
+        upstreamSawCancellation = request.signal.aborted;
+        request.signal.throwIfAborted();
+        throw new Error('The JATS exchange did not receive the caller’s signal');
+      },
+    });
+    const ctx = createMockContext({ signal: caller.signal });
+    await expect(
+      getBiorxivFullTextService().fetchFullText(
+        'medrxiv',
+        DOI,
+        '1',
+        startCallDeadline(),
+        ctx,
+        JATS_URL,
+      ),
+    ).rejects.toBe(cancellation);
+    expect(upstreamSawCancellation).toBe(true);
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it('honors a Retry-After from the XML source without retrying past the call deadline', async () => {
+    http.route({ match: HTML_URL, respond: () => new Response(null, { status: 403 }) });
+    http.route({
+      match: JATS_URL,
+      respond: () => new Response(null, { status: 429, headers: { 'retry-after': '240' } }),
+    });
+    const reply = await runToolContract(biorxivGetFulltextTool, { doi: DOI, version: 1 });
+    expect(reply.isError).toBe(true);
+    const text = reply.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n');
+    expect(text).toContain('rate_limited');
+    expect(text).toContain('240 seconds');
+    expect(text).toContain('JATS XML source');
+    expect(reply.structuredContent).toMatchObject({
+      error: {
+        data: {
+          sourceUrl: JATS_URL,
+          recovery: { hint: expect.stringContaining('JATS XML source') },
+        },
+      },
+    });
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it('attributes a transient XML outage to the XML source on both surfaces', async () => {
+    http.route({ match: HTML_URL, respond: () => new Response(null, { status: 403 }) });
+    http.route({ match: JATS_URL, respond: () => new Response(null, { status: 502 }) });
+    const reply = await runToolContract(biorxivGetFulltextTool, { doi: DOI, version: 1 });
+    const text = reply.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n');
+    expect(reply.isError).toBe(true);
+    expect(reply.structuredContent).toMatchObject({
+      error: {
+        message: expect.stringContaining('JATS XML source'),
+        data: {
+          reason: 'upstream_unavailable',
+          sourceUrl: JATS_URL,
+          recovery: { hint: expect.stringContaining('JATS XML source') },
+        },
+      },
+    });
+    expect(text).toContain('JATS XML source');
+    expect(text).toContain('upstream_unavailable');
+    expect(text).not.toContain('article page did not answer');
   });
 
   it('matches the words across every page of a large article, on every page', async () => {

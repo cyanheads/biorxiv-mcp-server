@@ -281,7 +281,7 @@ describe('BiorxivFullTextService', () => {
     if (result.kind === 'article') expect(result.title).toBeUndefined();
   });
 
-  it('caches under the v5 key generation, never reading a v1, v2, v3, or v4 entry back', async () => {
+  it('caches under the v6 key generation, never reading a v1, v2, v3, or v4 entry back', async () => {
     mockFetch.mockResolvedValue(makeHtmlResponse(ARTICLE_HTML));
     mockExtract.mockResolvedValue({ content: 'Fresh extraction.' });
     const ctx = tenantCtx();
@@ -305,9 +305,20 @@ describe('BiorxivFullTextService', () => {
     const result = await service.fetchFullText('biorxiv', DOI, '1', startCallDeadline(), ctx);
     expect(result.kind === 'article' && result.markdown).toBe('Fresh extraction.');
     expect(mockFetch).toHaveBeenCalledTimes(1);
-    expect(await ctx.state.get(`fulltext/v5/biorxiv/${DOI}/1`)).toMatchObject({
+    expect(await ctx.state.get(`fulltext/v6/biorxiv/${DOI}/1`)).toMatchObject({
+      contentFormat: 'html-markdown',
       markdown: 'Fresh extraction.',
     });
+  });
+
+  it('continues serving an HTML extraction cached by a previous release', async () => {
+    const ctx = tenantCtx();
+    const sourceUrl = `https://www.biorxiv.org/content/${DOI}v1.full`;
+    const cached = { markdown: 'Previously extracted Markdown.', sourceUrl };
+    await ctx.state.set(`fulltext/v5/biorxiv/${DOI}/1`, cached);
+    const result = await service.fetchFullText('biorxiv', DOI, '1', startCallDeadline(), ctx);
+    expect(result).toEqual({ ...cached, kind: 'article', contentFormat: 'html-markdown' });
+    expect(mockFetch).not.toHaveBeenCalled();
   });
 
   // ── Extraction on Highwire article pages ─────────────────────────────────────

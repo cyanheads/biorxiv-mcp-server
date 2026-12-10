@@ -46,6 +46,7 @@ const SOURCE_URL = `https://www.biorxiv.org/content/${DOI}v2.full`;
 function articleResult(markdown: string): FullTextFetchResult {
   return {
     kind: 'article',
+    contentFormat: 'html-markdown',
     markdown,
     title: 'Bilateral integration in somatosensory cortex',
     sourceUrl: SOURCE_URL,
@@ -90,6 +91,7 @@ describe('biorxivGetFulltextTool', () => {
       '2',
       expect.any(Number),
       expect.anything(),
+      undefined,
     );
   });
 
@@ -129,6 +131,7 @@ describe('biorxivGetFulltextTool', () => {
       '2',
       expect.any(Number),
       expect.anything(),
+      undefined,
     );
   });
 
@@ -148,6 +151,7 @@ describe('biorxivGetFulltextTool', () => {
       '3',
       expect.any(Number),
       expect.anything(),
+      undefined,
     );
   });
 
@@ -184,6 +188,7 @@ describe('biorxivGetFulltextTool', () => {
       '1',
       expect.any(Number),
       expect.anything(),
+      undefined,
     );
   });
 
@@ -304,6 +309,7 @@ describe('biorxivGetFulltextTool', () => {
       '1',
       expect.any(Number),
       expect.anything(),
+      undefined,
     );
   });
 
@@ -436,6 +442,7 @@ describe('biorxivGetFulltextTool', () => {
     beforeEach(() => {
       mockFetchFullText.mockResolvedValue({
         kind: 'article',
+        contentFormat: 'html-markdown',
         markdown: TWENTY_WORDS,
         sourceUrl: SOURCE_URL,
         omittedTables: TABLES,
@@ -802,6 +809,7 @@ describe('biorxivGetFulltextTool', () => {
           '2',
           expect.any(Number),
           expect.anything(),
+          undefined,
         );
       },
     );
@@ -1202,7 +1210,7 @@ describe('biorxivGetFulltextTool', () => {
 
     const hint = recoveryHint(err);
     expect(hint).toContain('94 seconds');
-    expect(hint).toContain('article-page origin');
+    expect(hint).toContain('full-text origin');
     expect(hint).toContain('biorxiv_get_preprint');
     // Same reason, two origins — the payloads stay structurally distinguishable
     expect(err.data?.sourceUrl).toBe(SOURCE_URL);
@@ -1266,7 +1274,7 @@ describe('biorxivGetFulltextTool', () => {
       { context: { errors: biorxivGetFulltextTool.errors } },
     );
     const expected =
-      'Use biorxiv_get_preprint for the title, metadata, and current abstract (the latest revision’s; it holds no earlier revision’s own abstract) — a readable full-text page is not available for this preprint.';
+      'Use biorxiv_get_preprint for the title, metadata, and current abstract. The abstract describes the latest revision.';
     expect(envelopeHint(result)).toBe(expected);
     const text = result.content
       .map((block) => (block.type === 'text' ? block.text : ''))
@@ -1314,7 +1322,9 @@ describe('biorxivGetFulltextTool', () => {
     expect(text).toContain('The article body.');
     expect(text).toContain(SOURCE_URL);
     expect(text).toContain('html-markdown');
-    expect(text).toContain('not JATS');
+    expect(text).toContain(
+      'Extracted from the rendered HTML page — section structure is best-effort and not guaranteed (this is not JATS). Treat headings and reference formatting as approximate.',
+    );
     expect(text).toContain('End of extracted text');
   });
 
@@ -1343,6 +1353,7 @@ describe('biorxivGetFulltextTool', () => {
     const sourceUrl = `https://www.biorxiv.org/content/${DOI}v2.full?utm_source=x_y`;
     mockFetchFullText.mockResolvedValue({
       kind: 'article',
+      contentFormat: 'html-markdown',
       markdown,
       title: UPSTREAM.title,
       sourceUrl,

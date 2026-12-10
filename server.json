@@ -29,14 +29,14 @@
         },
         {
           "name": "BIORXIV_WEB_BASE_URL",
-          "description": "bioRxiv website base URL \u2014 source of rendered full-text HTML pages for biorxiv_get_fulltext.",
+          "description": "bioRxiv website base URL for article HTML, dated link resolution, and publisher XML links.",
           "format": "string",
           "isRequired": false,
           "default": "https://www.biorxiv.org"
         },
         {
           "name": "MEDRXIV_WEB_BASE_URL",
-          "description": "medRxiv website base URL \u2014 source of rendered full-text HTML pages for biorxiv_get_fulltext.",
+          "description": "medRxiv website base URL for article HTML, dated link resolution, and publisher XML links.",
           "format": "string",
           "isRequired": false,
           "default": "https://www.medrxiv.org"
@@ -81,14 +81,14 @@
         },
         {
           "name": "BIORXIV_WEB_BASE_URL",
-          "description": "bioRxiv website base URL \u2014 source of rendered full-text HTML pages for biorxiv_get_fulltext.",
+          "description": "bioRxiv website base URL for article HTML, dated link resolution, and publisher XML links.",
           "format": "string",
           "isRequired": false,
           "default": "https://www.biorxiv.org"
         },
         {
           "name": "MEDRXIV_WEB_BASE_URL",
-          "description": "medRxiv website base URL \u2014 source of rendered full-text HTML pages for biorxiv_get_fulltext.",
+          "description": "medRxiv website base URL for article HTML, dated link resolution, and publisher XML links.",
           "format": "string",
           "isRequired": false,
           "default": "https://www.medrxiv.org"

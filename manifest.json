@@ -46,14 +46,14 @@
     },
     "BIORXIV_WEB_BASE_URL": {
       "title": "bioRxiv Website Base URL",
-      "description": "Source of rendered full-text HTML pages for biorxiv_get_fulltext. Change only to point at a mirror.",
+      "description": "Publisher origin for article HTML, dated link resolution, and publisher XML links. Change only to point at a mirror.",
       "type": "string",
       "required": false,
       "default": "https://www.biorxiv.org"
     },
     "MEDRXIV_WEB_BASE_URL": {
       "title": "medRxiv Website Base URL",
-      "description": "Source of rendered full-text HTML pages for biorxiv_get_fulltext. Change only to point at a mirror.",
+      "description": "Publisher origin for article HTML, dated link resolution, and publisher XML links. Change only to point at a mirror.",
       "type": "string",
       "required": false,
       "default": "https://www.medrxiv.org"

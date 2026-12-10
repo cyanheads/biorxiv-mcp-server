@@ -1,7 +1,9 @@
 /**
  * @fileoverview BiorxivFullTextService — fetches a preprint's rendered full-text
  * HTML page from the bioRxiv/medRxiv website (`www.{server}.org/content/{doi}v{N}.full`)
- * and extracts readable Markdown via the framework HTML extractor. The page is
+ * and extracts readable Markdown via the framework HTML extractor. A refused
+ * page falls back to the selected revision's publisher-advertised JATS XML.
+ * The HTML page is
  * reshaped first (`prepareArticlePage`) so the extractor keeps inline citation
  * labels, reference text, and every article block, renders each figure and
  * reference number once, sets each display formula in a block of its own, and
@@ -16,7 +18,7 @@
  * the extractor.
  *
  * Extracted articles are cached in `ctx.state` under
- * `fulltext/v5/{server}/{doi}/{version}` for {@link FULLTEXT_CACHE_TTL_SECONDS}
+ * `fulltext/v6/{server}/{doi}/{version}` for {@link FULLTEXT_CACHE_TTL_SECONDS}
  * seconds, so paging a long article with offset/limit costs one origin fetch and
  * one extraction instead of one per chunk. `ctx.state` is tenant-scoped, which is
  * the intended blast radius — no cross-tenant or process-wide sharing. Only
@@ -31,13 +33,16 @@ import type { Context } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { McpError } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
-import { fetchWithTimeout, htmlExtractor } from '@cyanheads/mcp-ts-core/utils';
+import { defaultIsTransient, fetchWithTimeout, htmlExtractor } from '@cyanheads/mcp-ts-core/utils';
 import { parseHTML } from 'linkedom';
+import { toMarkdown } from 'scholarly-parse';
+import { parseJats } from 'scholarly-parse/jats';
 import { getServerConfig } from '@/config/server-config.js';
 import type { BiorxivServer } from '@/services/biorxiv/types.js';
 import {
   type CallDeadline,
   parseRetryAfterSeconds,
+  remainingBudgetMs,
   retryWithinBudget,
   SERVER_VERSION,
 } from '@/services/shared.js';
@@ -68,6 +73,9 @@ const DETERMINISTIC_UNAVAILABLE_STATUSES = new Set([401, 403, 404, 410, 451]);
  * thrown error and its classification are unchanged.
  */
 const EXPECTED_STATUSES = [...DETERMINISTIC_UNAVAILABLE_STATUSES, 429];
+const XML_REDIRECT_STATUSES = [301, 302, 303, 307, 308];
+const XML_MAX_REDIRECTS = 5;
+const XML_MAX_BYTES = 32 * 1024 * 1024;
 
 /**
  * Lifetime of a cached extraction. A published version's rendered page is
@@ -78,21 +86,12 @@ const EXPECTED_STATUSES = [...DETERMINISTIC_UNAVAILABLE_STATUSES, 429];
 const FULLTEXT_CACHE_TTL_SECONDS = 3_600;
 
 /**
- * Cache key: `fulltext/v5/{server}/{doi}/{version}`. Slash-delimited because the
- * storage layer validates keys against `[a-zA-Z0-9_.\-/]` — a colon separator is
- * rejected outright, and a DOI's own `/` and `.` are already inside the allowed
- * set. The `v5` segment is the cached-value generation — bump it when
- * {@link CachedArticle} or the Markdown it holds changes shape, so entries
- * written by an older build are never read back. (`v2` dropped the extractor's
- * `wordCount`; `v3` added `omittedTables` and keeps citation labels and
- * reference text; `v4` renders each figure once, numbers each reference once,
- * and sets each display formula in a block of its own; `v5` keeps a short
- * section whose heading holds a navigation word, sets a list nested in a
- * reference entry inline, and drops a duplicate one whose names the entry
- * already gives.)
+ * Generation 6 stores the extraction format. Generation 5 contains equivalent
+ * HTML extracts without that field and is read through for existing page walks.
+ * Older generations hold different Markdown and cannot preserve page offsets.
  */
 const cacheKeyFor = (server: BiorxivServer, doi: string, version: string): string =>
-  `fulltext/v5/${server}/${doi}/${version}`;
+  `fulltext/v6/${server}/${doi}/${version}`;
 
 /**
  * The block elements Defuddle's low-score removal scores (`BLOCK_ELEMENTS` in
@@ -474,14 +473,19 @@ function prepareArticlePage(
  */
 async function readCachedArticle(ctx: Context, key: string): Promise<CachedArticle | undefined> {
   try {
-    return (await ctx.state.get<CachedArticle>(key)) ?? undefined;
+    const current = await ctx.state.get<CachedArticle>(key);
+    if (current) return current;
+    const legacy = await ctx.state.get<Omit<CachedArticle, 'contentFormat'>>(
+      key.replace('fulltext/v6/', 'fulltext/v5/'),
+    );
+    if (legacy) return { ...legacy, contentFormat: 'html-markdown' };
   } catch (err) {
     ctx.log.warning('Full-text cache read failed — falling through to the origin', {
       key,
       error: err instanceof Error ? err.message : String(err),
     });
-    return;
   }
+  return undefined;
 }
 
 /** Writes an extraction to the cache; a storage failure only costs the next page a refetch. */
@@ -545,6 +549,7 @@ export type FullTextFetchResult =
   | {
       kind: 'article';
       markdown: string;
+      contentFormat: 'html-markdown' | 'jats-markdown';
       title?: string;
       sourceUrl: string;
       /** Tables the page names without cells, in page order; absent when none. */
@@ -561,11 +566,92 @@ export type FullTextFetchResult =
        * in prose — an HTTP-date read as seconds renders nonsense.
        */
       retryAfter?: number;
+      representation?: 'jats';
       sourceUrl: string;
     };
 
 /** The article payload as written to (and read back from) the `ctx.state` cache. */
 type CachedArticle = Omit<Extract<FullTextFetchResult, { kind: 'article' }>, 'kind'>;
+type HtmlFetchResult = FullTextFetchResult | { kind: 'refused'; detail: string; sourceUrl: string };
+
+function httpFailure(error: unknown) {
+  return error instanceof McpError
+    ? (error.data as
+        | { retryAfter?: unknown; status?: number; headers?: Record<string, string> }
+        | undefined)
+    : undefined;
+}
+
+function rateLimitedPage(
+  error: unknown,
+  sourceUrl: string,
+  ctx: Context,
+  representation?: 'jats',
+): FullTextFetchResult {
+  const retryAfter = parseRetryAfterSeconds(httpFailure(error)?.retryAfter);
+  const origin = representation === 'jats' ? 'JATS XML source' : 'full-text origin';
+  ctx.log.info('Full-text origin rate-limited the request', {
+    sourceUrl,
+    status: 429,
+    ...(retryAfter !== undefined && { retryAfter }),
+  });
+  return {
+    kind: 'unavailable',
+    reason: 'rate_limited',
+    detail:
+      retryAfter === undefined
+        ? `The ${origin} is rate-limiting this host (HTTP 429).`
+        : `The ${origin} is rate-limiting this host (HTTP 429) and asked for a ${retryAfter}-second wait before the next request.`,
+    ...(retryAfter !== undefined && { retryAfter }),
+    ...(representation && { representation }),
+    sourceUrl,
+  };
+}
+
+/** Metadata may name an origin, but only the resolved publisher or its configured mirror can serve XML. */
+function articleXmlUrl(value: string | undefined, base: URL, publisher: string): URL | undefined {
+  if (!value) return;
+  const url = URL.parse(value, base);
+  if (
+    url &&
+    (url.protocol === 'https:' || url.protocol === 'http:') &&
+    !url.username &&
+    !url.password &&
+    (url.origin === base.origin || url.origin === publisher)
+  ) {
+    return url;
+  }
+  return undefined;
+}
+
+/** Enforce the JATS parser's input budget before buffering its response. */
+async function readArticleXml(response: Response): Promise<Uint8Array | undefined> {
+  if (!response.body) return undefined;
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > XML_MAX_BYTES) {
+        await reader.cancel();
+        return undefined;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const data = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    data.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return data;
+}
 
 export class BiorxivFullTextService {
   private readonly webBaseUrls: Record<BiorxivServer, string>;
@@ -602,6 +688,7 @@ export class BiorxivFullTextService {
     version: string,
     deadline: CallDeadline,
     ctx: Context,
+    jatsxmlUrl?: string,
   ): Promise<FullTextFetchResult> {
     const encodedDoi = doi.split('/').map(encodeURIComponent).join('/');
     const sourceUrl = `${this.webBaseUrls[server]}/content/${encodedDoi}v${version}.full`;
@@ -613,11 +700,125 @@ export class BiorxivFullTextService {
     if (cacheKey) {
       const cached = await readCachedArticle(ctx, cacheKey);
       if (cached) {
-        ctx.log.debug('Serving full text from cache', { cacheKey, sourceUrl });
+        ctx.log.debug('Serving full text from cache', { cacheKey, sourceUrl: cached.sourceUrl });
         return { kind: 'article', ...cached };
       }
     }
 
+    let result = await this.fetchHtml(sourceUrl, deadline, ctx);
+    if (result.kind === 'refused') {
+      const publisher = `https://www.${server}.org`;
+      const xml = articleXmlUrl(jatsxmlUrl, new URL(sourceUrl), publisher);
+      const fallback = xml && (await this.fetchJats(xml, publisher, doi, deadline, ctx));
+      result = fallback ?? {
+        kind: 'unavailable',
+        reason: 'blocked',
+        detail: xml
+          ? `${result.detail} The revision's JATS source did not yield a readable body.`
+          : result.detail,
+        sourceUrl,
+      };
+    }
+    ctx.signal.throwIfAborted();
+    if (cacheKey && result.kind === 'article') {
+      const { kind: _, ...article } = result;
+      await writeCachedArticle(ctx, cacheKey, article);
+    }
+    return result;
+  }
+
+  private async fetchJats(
+    source: URL,
+    publisher: string,
+    doi: string,
+    deadline: CallDeadline,
+    ctx: Context,
+  ): Promise<FullTextFetchResult | undefined> {
+    const sourceUrl = source.href;
+    try {
+      const document = await retryWithinBudget(
+        async ({ signal }) => {
+          let current = source;
+          for (let hop = 0; hop <= XML_MAX_REDIRECTS; hop++) {
+            let response: Response;
+            try {
+              response = await fetchWithTimeout(
+                current,
+                Math.min(30_000, remainingBudgetMs(deadline)),
+                ctx,
+                {
+                  signal,
+                  redirect: 'manual',
+                  headers: { 'User-Agent': this.userAgent, Accept: 'application/xml, text/xml' },
+                  expectedStatuses: [...EXPECTED_STATUSES, ...XML_REDIRECT_STATUSES],
+                  errorHeaders: ['location'],
+                  errorBodyLimit: 0,
+                },
+              );
+            } catch (error) {
+              const failure = httpFailure(error);
+              if (
+                failure?.status === undefined ||
+                !XML_REDIRECT_STATUSES.includes(failure.status)
+              ) {
+                throw error;
+              }
+              // A publisher hop cannot redirect into a configured private mirror.
+              const next = articleXmlUrl(failure.headers?.location, current, publisher);
+              if (!next) return;
+              current = next;
+              continue;
+            }
+            const data = await readArticleXml(response);
+            if (!data) return;
+            const parsed = parseJats(data, { maxInputBytes: XML_MAX_BYTES });
+            if (!parsed.ok || parsed.document.body.length === 0) return;
+            const advertisedDoi = parsed.document.metadata.identifiers?.doi;
+            if (advertisedDoi && advertisedDoi !== doi.toLowerCase()) return;
+            return parsed.document;
+          }
+          return;
+        },
+        {
+          operation: 'BiorxivFullTextService.fetchJats',
+          context: ctx,
+          baseDelayMs: 500,
+          signal: ctx.signal,
+          deadline,
+        },
+      );
+      if (!document) return;
+      const markdown = toMarkdown(document, { metadata: false }).trim();
+      if (!markdown) return;
+      return {
+        kind: 'article',
+        markdown,
+        contentFormat: 'jats-markdown',
+        ...(document.metadata.title && { title: document.metadata.title }),
+        sourceUrl,
+      };
+    } catch (error) {
+      ctx.signal.throwIfAborted();
+      const status = httpFailure(error)?.status;
+      if (status === 429) return rateLimitedPage(error, sourceUrl, ctx, 'jats');
+      if (status !== undefined && status >= 400 && status < 500) return;
+      if (error instanceof McpError && defaultIsTransient(error)) {
+        throw new McpError(
+          error.code,
+          error.message,
+          { ...(error.data as Record<string, unknown> | undefined), jatsSourceUrl: sourceUrl },
+          { cause: error },
+        );
+      }
+      throw error;
+    }
+  }
+
+  private async fetchHtml(
+    sourceUrl: string,
+    deadline: CallDeadline,
+    ctx: Context,
+  ): Promise<HtmlFetchResult> {
     let html: string;
     try {
       html = await retryWithinBudget(
@@ -643,38 +844,16 @@ export class BiorxivFullTextService {
       // become an `unavailable` result; transient failures (5xx / timeout /
       // network / deadline expiry) bubble unchanged. A 429 the budget ran out
       // after arrives in place of the expiry, and is still the origin's answer.
-      const errData =
-        err instanceof McpError
-          ? (err.data as { retryAfter?: unknown; status?: unknown } | undefined)
-          : undefined;
-      const status = typeof errData?.status === 'number' ? errData.status : undefined;
-      if (status === 429) {
-        // Only the parsed Retry-After crosses into the result — err.data also
-        // carries the origin's block-page HTML (body/responseBody), which must
-        // never reach the client payload.
-        const retryAfter = parseRetryAfterSeconds(errData?.retryAfter);
-        ctx.log.info('Full-text origin rate-limited the request', {
-          sourceUrl,
-          status,
-          ...(retryAfter !== undefined && { retryAfter }),
-        });
-        return {
-          kind: 'unavailable',
-          reason: 'rate_limited',
-          detail:
-            retryAfter === undefined
-              ? 'The full-text origin is rate-limiting this host (HTTP 429).'
-              : `The full-text origin is rate-limiting this host (HTTP 429) and asked for a ${retryAfter}-second wait before the next request.`,
-          ...(retryAfter !== undefined && { retryAfter }),
-          sourceUrl,
-        };
-      }
+      const status = httpFailure(err)?.status;
+      if (status === 429) return rateLimitedPage(err, sourceUrl, ctx);
       if (status !== undefined && DETERMINISTIC_UNAVAILABLE_STATUSES.has(status)) {
         ctx.log.info('Full-text HTML page unavailable', { sourceUrl, status });
+        const detail = `The full-text HTML page is not accessible (HTTP ${status}). The origin may restrict programmatic access, or this version has no rendered HTML page.`;
+        if (status === 403) return { kind: 'refused', detail, sourceUrl };
         return {
           kind: 'unavailable',
           reason: 'blocked',
-          detail: `The full-text HTML page is not accessible (HTTP ${status}). The origin may restrict programmatic access, or this version has no rendered HTML page.`,
+          detail,
           sourceUrl,
         };
       }
@@ -686,8 +865,7 @@ export class BiorxivFullTextService {
     if (isChallengePage(html)) {
       ctx.log.warning('Full-text page returned a bot-challenge/interstitial', { sourceUrl });
       return {
-        kind: 'unavailable',
-        reason: 'blocked',
+        kind: 'refused',
         detail:
           'The full-text page returned a bot-challenge/interstitial instead of the article. The origin is blocking programmatic access from this host.',
         sourceUrl,
@@ -711,18 +889,14 @@ export class BiorxivFullTextService {
       };
     }
 
-    const article: CachedArticle = {
+    return {
+      kind: 'article',
       markdown,
+      contentFormat: 'html-markdown',
       ...(extracted.title && { title: extracted.title }),
       sourceUrl,
       ...(page.omittedTables.length > 0 && { omittedTables: page.omittedTables }),
     };
-    // Success path only — an unavailable result must recover on a later call.
-    if (cacheKey) {
-      await writeCachedArticle(ctx, cacheKey, article);
-    }
-
-    return { kind: 'article', ...article };
   }
 }
 

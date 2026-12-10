@@ -12,6 +12,7 @@ import {
   CALL_BUDGET_MS,
   type CallDeadline,
   describeWait,
+  detailsNotFoundHint,
   detectHtmlError,
   escapeMarkdown,
   findRateLimit,
@@ -20,6 +21,7 @@ import {
   normalizeDoi,
   normalizeRorId,
   normalizeUpstreamText,
+  parseDoiReference,
   parseRetryAfterSeconds,
   remainingBudgetMs,
   retryWithinBudget,
@@ -1137,6 +1139,55 @@ describe('findRateLimit', () => {
     // No `reason` marker — the framework's own status mapping, not our contract.
     const bare = new McpError(JsonRpcErrorCode.RateLimited, 'Status: 429', { status: 429 });
     expect(findRateLimit([bare])).toBeUndefined();
+  });
+});
+
+describe('parseDoiReference', () => {
+  it.each([
+    '',
+    '.abstract',
+    '.full',
+    '.full-text',
+    '.full.pdf',
+    '.full.pdf+html',
+    '.full.txt',
+    '.ppt',
+    '.full.xml',
+    '.figures-only',
+    '.article-info',
+    '.article-metrics',
+    '.supplementary-material',
+    '.external-links',
+    '.e-letters',
+    '.full.print',
+    '.short',
+  ])('preserves the dated article identity through the %s page form', (suffix) => {
+    const manuscriptId = '2024.04.30.591818';
+    const path = `/content/biorxiv/early/2024/05/01/${manuscriptId}`;
+    const expected = { kind: 'early', server: 'biorxiv', path, manuscriptId };
+    expect(parseDoiReference(`https://www.biorxiv.org${path}${suffix}`)).toEqual(expected);
+    expect(
+      parseDoiReference(`http://biorxiv.org${path}.v02${suffix.toUpperCase()}/?citation=1#pdf`),
+    ).toEqual({ ...expected, version: '2' });
+  });
+});
+
+describe('detailsNotFoundHint', () => {
+  it.each([
+    '10.1101/2024.04.30.591818',
+    '10.1101/gr.123456.1.component',
+    '10.64898/2026.08.12.26360302v2.full.v3',
+    '10.64898/2026.08.12.26360302.v2.typo.v3',
+  ])('keeps ordinary or ambiguous misses on the same path for %s', (doi) => {
+    expect(detailsNotFoundHint(doi, ['biorxiv', 'medrxiv'], 'Check the DOI.')).toBe(
+      'Check the DOI.',
+    );
+  });
+
+  it('preserves the attached revision when suggesting that a caller drop a suffix', () => {
+    expect(detailsNotFoundHint('10.1101/049882v2.typo', ['biorxiv'], 'Check the DOI.')).toContain(
+      'Kept the unrecognized suffix ".typo" after 10.1101/049882v2.',
+    );
   });
 });
 

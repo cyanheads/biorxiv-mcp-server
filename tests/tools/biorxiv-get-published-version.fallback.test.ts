@@ -294,27 +294,39 @@ describe('biorxiv_get_published_version — /details fallback for DOIs /pubs can
     expect(out.notice).toMatch(/retry/i);
   });
 
-  it('raises doi_not_found when /details lists no journal version on the server holding the preprint (#46)', async () => {
-    answer({
-      [`/pubs/biorxiv/${NEW_DOI}/json`]: PUBS_UNPARSED,
-      [`/pubs/medrxiv/${NEW_DOI}/json`]: PUBS_UNPARSED,
-      [`/details/biorxiv/${NEW_DOI}/0/json`]: DETAILS_EMPTY,
-      [`/details/medrxiv/${NEW_DOI}/0/json`]: details('NA'),
-    });
-    const result = await run({ doi: NEW_DOI });
+  it.each([undefined, 'medrxiv'])(
+    'raises doi_not_found with recorded publication recovery (server %s)',
+    async (server) => {
+      answer({
+        [`/pubs/biorxiv/${NEW_DOI}/json`]: PUBS_UNPARSED,
+        [`/pubs/medrxiv/${NEW_DOI}/json`]: PUBS_UNPARSED,
+        [`/details/biorxiv/${NEW_DOI}/0/json`]: DETAILS_EMPTY,
+        [`/details/medrxiv/${NEW_DOI}/0/json`]: details('NA'),
+      });
+      const result = await run({ doi: NEW_DOI, server });
 
-    expect(result.isError).toBe(true);
-    const error = structured(result).error;
-    expect(error).toMatchObject({
-      code: JsonRpcErrorCode.NotFound,
-      data: { reason: 'doi_not_found', doi: NEW_DOI, servers: ['biorxiv', 'medrxiv'] },
-    });
-    expect(error?.message).toMatch(/no published journal version/i);
-    expect(error?.message).toContain('medrxiv');
-    const rendered = text(result);
-    expect(rendered).toContain('Recovery:');
-    expect(rendered).toContain('(reason doi_not_found)');
-  });
+      expect(result.isError).toBe(true);
+      const error = structured(result).error;
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.NotFound,
+        data: {
+          reason: 'doi_not_found',
+          doi: NEW_DOI,
+          servers: server ? [server] : ['biorxiv', 'medrxiv'],
+          recovery: {
+            hint: 'No journal version is recorded for this preprint. Check again later.',
+          },
+        },
+      });
+      expect(error?.message).toMatch(/no published journal version/i);
+      expect(error?.message).toContain('medrxiv');
+      const rendered = text(result);
+      expect(rendered).toContain(
+        'Recovery: No journal version is recorded for this preprint. Check again later.',
+      );
+      expect(rendered).toContain('(reason doi_not_found)');
+    },
+  );
 
   it('raises doi_not_found naming the missing preprint when no server holds the DOI', async () => {
     answer({

@@ -262,7 +262,7 @@ describe('biorxivGetPublishedVersionTool', () => {
     const NO_PREPRINT_HINT =
       'No preprint has this DOI — check it, or find the preprint with biorxiv_search_preprints. A Cold Spring Harbor Laboratory Press journal DOI (10.1101/gr.…, 10.1101/gad.…, 10.1101/lm.…) shares the preprint prefix but cannot be looked up by DOI: search for its preprint by title instead.';
     const NO_JOURNAL_VERSION_HINT =
-      'No journal version is recorded for this preprint yet — confirm the DOI with biorxiv_get_preprint, or check again later.';
+      'No journal version is recorded for this preprint. Check again later.';
     const scopedTo = (server: string, hint: string) =>
       `${RETRY_BOTH} — this call checked only ${server}. ${hint}`;
     const notFound = async (doi: string, server?: 'biorxiv' | 'medrxiv') => {
@@ -306,12 +306,13 @@ describe('biorxivGetPublishedVersionTool', () => {
       },
     );
 
-    it('scopes the retry on a preprint that lists no journal version the same way', async () => {
+    it('gives the same recovery in either scope after the preprint is found', async () => {
       mockGetDetails.mockResolvedValue([{ doi: '10.1101/2024.01.01.000001', version: '1' }]);
       const both = await notFound('10.1101/2024.01.01.000001');
       expect(both.hint).toBe(NO_JOURNAL_VERSION_HINT);
       const scoped = await notFound('10.1101/2024.01.01.000001', 'biorxiv');
-      expect(scoped.hint).toBe(scopedTo('biorxiv', NO_JOURNAL_VERSION_HINT));
+      expect(scoped.hint).toBe(NO_JOURNAL_VERSION_HINT);
+      expect(scoped.text).toContain(NO_JOURNAL_VERSION_HINT);
     });
 
     it('reads a component DOI as a whole journal DOI and names that case in the hint', async () => {

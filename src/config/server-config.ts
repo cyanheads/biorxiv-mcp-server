@@ -29,13 +29,13 @@ const ServerConfigSchema = z.object({
     .url()
     .default('https://www.biorxiv.org')
     .describe(
-      'bioRxiv website base URL — source of rendered full-text HTML pages for biorxiv_get_fulltext',
+      'bioRxiv website base URL for article HTML, dated link resolution, and publisher XML links',
     ),
   medrxivWebBaseUrl: z
     .url()
     .default('https://www.medrxiv.org')
     .describe(
-      'medRxiv website base URL — source of rendered full-text HTML pages for biorxiv_get_fulltext',
+      'medRxiv website base URL for article HTML, dated link resolution, and publisher XML links',
     ),
   clampLimits: z
     .stringbool()

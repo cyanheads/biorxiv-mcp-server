@@ -10,7 +10,8 @@
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { resetServerConfig } from '@/config/server-config.js';
 import { biorxivGetFulltextTool } from '@/mcp-server/tools/definitions/biorxiv-get-fulltext.tool.js';
 import { biorxivGetPreprintTool } from '@/mcp-server/tools/definitions/biorxiv-get-preprint.tool.js';
 import { biorxivGetPublishedVersionTool } from '@/mcp-server/tools/definitions/biorxiv-get-published-version.tool.js';
@@ -86,6 +87,7 @@ describe('DOI input — bare DOIs already accepted reach the service unchanged',
       ]);
       mockFetchFullText.mockResolvedValue({
         kind: 'article',
+        contentFormat: 'html-markdown',
         markdown: 'Body text.',
         sourceUrl: `https://www.biorxiv.org/content/${doi}v2.full`,
       });
@@ -105,6 +107,7 @@ describe('DOI input — bare DOIs already accepted reach the service unchanged',
         '2',
         expect.any(Number),
         expect.anything(),
+        undefined,
       );
       expect(result.doi).toBe(doi);
       expect(result.version).toBe('2');
@@ -230,6 +233,7 @@ describe('biorxiv_get_fulltext — requested version', () => {
     mockFetchFullText.mockImplementation((server: string, doi: string, version: string) =>
       Promise.resolve({
         kind: 'article',
+        contentFormat: 'html-markdown',
         markdown: 'Body text of the article.',
         sourceUrl: `https://www.${server}.org/content/${doi}v${version}.full`,
       }),
@@ -250,6 +254,7 @@ describe('biorxiv_get_fulltext — requested version', () => {
       '3',
       expect.any(Number),
       expect.anything(),
+      undefined,
     );
   });
 
@@ -268,6 +273,7 @@ describe('biorxiv_get_fulltext — requested version', () => {
       '2',
       expect.any(Number),
       expect.anything(),
+      undefined,
     );
     expect(result).toMatchObject({ doi: BARE, version: '2' });
     expect(result.sourceUrl).toContain(`${BARE}v2.full`);
@@ -287,6 +293,7 @@ describe('biorxiv_get_fulltext — requested version', () => {
       '2',
       expect.any(Number),
       expect.anything(),
+      undefined,
     );
   });
 
@@ -319,6 +326,7 @@ describe('biorxiv_get_fulltext — requested version', () => {
   it('keeps the requested version in the next-chunk prompt so paging stays on it', async () => {
     mockFetchFullText.mockResolvedValue({
       kind: 'article',
+      contentFormat: 'html-markdown',
       markdown: 'x'.repeat(120),
       sourceUrl: `https://www.biorxiv.org/content/${BARE}v1.full`,
     });
@@ -364,6 +372,7 @@ describe('biorxiv_get_fulltext — requested version', () => {
         '2',
         expect.any(Number),
         expect.anything(),
+        undefined,
       );
     },
   );
@@ -374,8 +383,11 @@ describe('biorxiv_get_fulltext — requested version', () => {
     expect(result.structuredContent).toMatchObject({
       error: { code: JsonRpcErrorCode.ValidationError, data: { reason: 'version_conflict' } },
     });
-    expect(envelopeHint(result)).toMatch(/version/);
+    expect(envelopeHint(result)).toBe(
+      'Name the version once — drop the vN suffix from the DOI or the version input — or make the two agree.',
+    );
     const text = textOf(result);
+    expect(text).toContain(envelopeHint(result));
     expect(text).toContain('Recovery:');
     expect(text).toContain('(reason version_conflict)');
   });
@@ -458,6 +470,14 @@ describe('biorxiv_get_preprint — an unrecognized suffix is looked up as sent',
     const text = textOf(result);
     expect(text).toContain(`${TYPO}, ${SUPPLEMENT}`);
     expect(text).toContain('(reason doi_not_found');
+    expect(text).toContain('Kept the unrecognized suffix ".typo"');
+    expect(text).toContain('Kept the unrecognized suffix ".supplement1"');
+    expect(mockGetDetails.mock.calls.map(([doi]) => doi)).toEqual([
+      TYPO,
+      TYPO,
+      SUPPLEMENT,
+      SUPPLEMENT,
+    ]);
   });
 
   it('reports each as its own not_found entry beside a DOI that resolves', async () => {
@@ -466,14 +486,295 @@ describe('biorxiv_get_preprint — an unrecognized suffix is looked up as sent',
     expect(result.structuredContent).toMatchObject({
       preprints: [{ doi: HELD }],
       failed: [
-        { doi: TYPO, reason: 'not_found', retryable: false },
-        { doi: SUPPLEMENT, reason: 'not_found', retryable: false },
+        {
+          doi: TYPO,
+          reason: 'not_found',
+          retryable: false,
+          error: expect.stringContaining('".typo"'),
+        },
+        {
+          doi: SUPPLEMENT,
+          reason: 'not_found',
+          retryable: false,
+          error: expect.stringContaining('".supplement1"'),
+        },
       ],
       unprocessed: [],
     });
     const text = textOf(result);
     expect(text).toContain(`- **${TYPO}**: Not found on bioRxiv or medRxiv.`);
     expect(text).toContain(`- **${SUPPLEMENT}**: Not found on bioRxiv or medRxiv.`);
+    expect(text).toContain('Kept the unrecognized suffix ".typo"');
+    expect(text).toContain('Kept the unrecognized suffix ".supplement1"');
     expect(text).toContain('(not_found, retryable: false)');
+  });
+
+  it('adds the same diagnosis to full-text confirmed misses on both surfaces', async () => {
+    const result = await runToolContract(biorxivGetFulltextTool, { doi: TYPO, server: 'biorxiv' });
+    const hint = 'Kept the unrecognized suffix ".typo"';
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: { reason: 'doi_not_found', recovery: { hint: expect.stringContaining(hint) } },
+      },
+    });
+    expect(textOf(result)).toContain(hint);
+    expect(textOf(result)).toContain('Retry with server="both"');
+    expect(mockGetDetails).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('canonical early article URLs', () => {
+  const MED_ID = '2026.08.12.26360302';
+  const MED_DOI = `10.64898/${MED_ID}`;
+  const MED_EARLY = `https://www.medrxiv.org/content/medrxiv/early/2026/08/17/${MED_ID}`;
+  const BIO_ID = '2024.04.30.591818';
+  const BIO_DOI = `10.1101/${BIO_ID}`;
+  const BIO_EARLY = `https://www.biorxiv.org/content/biorxiv/early/2024/05/01/${BIO_ID}`;
+  const head = vi.fn<typeof fetch>();
+  const textOf = (result: Awaited<ReturnType<typeof runToolContract>>) =>
+    result.content.map((block) => ('text' in block ? block.text : '')).join('\n');
+
+  beforeEach(() => {
+    mockGetDetails.mockReset();
+    mockGetPublishedVersion.mockReset();
+    mockFetchFullText.mockReset();
+    head.mockReset();
+    vi.stubGlobal('fetch', head);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    resetServerConfig();
+  });
+
+  it('reads the medRxiv canonical redirect revision despite the details dates', async () => {
+    head.mockResolvedValueOnce(
+      new Response(null, { status: 301, headers: { location: `/content/${MED_DOI}v2` } }),
+    );
+    mockGetDetails.mockResolvedValue([
+      { doi: MED_DOI, version: '1', date: '2026-08-17', server: 'medrxiv' },
+      { doi: MED_DOI, version: '2', date: '2026-08-20', server: 'medrxiv' },
+      { doi: MED_DOI, version: '3', date: '2026-08-21', server: 'medrxiv' },
+    ]);
+    mockFetchFullText.mockResolvedValue({
+      kind: 'article',
+      contentFormat: 'html-markdown',
+      markdown: 'Body text.',
+      sourceUrl: `https://www.medrxiv.org/content/${MED_DOI}v2.full`,
+    });
+
+    const result = await runToolContract(biorxivGetFulltextTool, {
+      doi: `${MED_EARLY}.FULL.PDF/?from=citation#page=2`,
+    });
+    expect(result.structuredContent).toMatchObject({
+      doi: MED_DOI,
+      server: 'medrxiv',
+      version: '2',
+    });
+    expect(textOf(result)).toContain('**Version:** v2');
+    expect(head).toHaveBeenCalledExactlyOnceWith(
+      MED_EARLY,
+      expect.objectContaining({ method: 'HEAD', redirect: 'manual' }),
+    );
+    expect(mockGetDetails.mock.calls.map(([doi, server]) => [doi, server])).toEqual([
+      [MED_DOI, 'medrxiv'],
+    ]);
+  });
+
+  it('resolves a blocked bioRxiv article route from the exact PDF and one revision', async () => {
+    head
+      .mockResolvedValueOnce(new Response(null, { status: 403 }))
+      .mockResolvedValueOnce(
+        new Response(null, { headers: { 'content-type': 'application/pdf' } }),
+      );
+    mockGetDetails.mockImplementation(async (doi: string) =>
+      doi === BIO_DOI ? [{ doi, version: '1', server: 'biorxiv' }] : [],
+    );
+    const result = await runToolContract(biorxivGetPreprintTool, {
+      dois: [`${BIO_EARLY}.full.pdf`, BIO_DOI],
+    });
+
+    expect(result.structuredContent).toMatchObject({
+      preprints: [{ doi: BIO_DOI, revisions: [{ version: '1' }] }],
+      failed: [],
+    });
+    expect(textOf(result)).toContain(BIO_DOI);
+    expect(head.mock.calls.map(([url]) => url)).toEqual([BIO_EARLY, `${BIO_EARLY}.full.pdf`]);
+  });
+
+  it('looks up publication by the server and canonical DOI in the redirect', async () => {
+    head.mockResolvedValueOnce(
+      new Response(null, { status: 301, headers: { location: `/content/${MED_DOI}v2` } }),
+    );
+    mockGetPublishedVersion.mockResolvedValue({ preprintDoi: MED_DOI, publishedDoi: '10.1000/x' });
+    const result = await runToolContract(biorxivGetPublishedVersionTool, { doi: MED_EARLY });
+
+    expect(result.structuredContent).toMatchObject({ preprintDoi: MED_DOI, server: 'medrxiv' });
+    expect(textOf(result)).toContain('10.1000/x');
+    expect(mockGetPublishedVersion.mock.calls.map(([doi, server]) => [doi, server])).toEqual([
+      [MED_DOI, 'medrxiv'],
+    ]);
+    expect(mockGetDetails).not.toHaveBeenCalled();
+  });
+
+  it('validates the configured origin and its path prefix with a legacy numeric DOI', async () => {
+    vi.stubEnv('BIORXIV_WEB_BASE_URL', 'https://publisher.example/mirror');
+    resetServerConfig();
+    const doi = '10.1101/049882';
+    head.mockResolvedValueOnce(
+      new Response(null, {
+        status: 302,
+        headers: { location: `/mirror/content/${doi}v2` },
+      }),
+    );
+    mockGetDetails.mockResolvedValue([{ doi, version: '2', server: 'biorxiv' }]);
+    const result = await runToolContract(biorxivGetPreprintTool, {
+      dois: ['biorxiv.org/content/biorxiv/early/2016/08/10/049882.full.V2'],
+    });
+
+    expect(result.structuredContent).toMatchObject({ preprints: [{ doi }] });
+    expect(head).toHaveBeenCalledExactlyOnceWith(
+      'https://publisher.example/mirror/content/biorxiv/early/2016/08/10/049882',
+      expect.objectContaining({ redirect: 'manual' }),
+    );
+  });
+
+  it.each([
+    'https://www.biorxiv.org/content/medrxiv/early/2026/08/17/2026.08.12.26360302',
+    'https://www.medrxiv.org/content/medrxiv/early/2026/02/30/2026.08.12.26360302',
+    `${MED_EARLY}v1.full.v2`,
+    `${MED_EARLY}.typo`,
+  ])('rejects an invalid early reference without I/O (%s)', async (doi) => {
+    const result = await runToolContract(biorxivGetPreprintTool, { dois: [doi] });
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_doi_format' } },
+    });
+    expect(head).not.toHaveBeenCalled();
+  });
+
+  it('reports a valid early link outside the selected scope without a network request', async () => {
+    const result = await runToolContract(biorxivGetPreprintTool, {
+      dois: [MED_EARLY],
+      server: 'biorxiv',
+    });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'doi_not_found',
+          recovery: { hint: expect.stringContaining('server="medrxiv"') },
+        },
+      },
+    });
+    expect(textOf(result)).toContain('server="medrxiv"');
+    expect(head).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    `https://publisher.example/content/${MED_DOI}v2`,
+    `/content/${MED_DOI}`,
+    '/content/10.64898/2026.08.12.26999999v2',
+  ])('leaves untrusted or ambiguous redirects unresolved (%s)', async (location) => {
+    head.mockResolvedValueOnce(new Response(null, { status: 301, headers: { location } }));
+    const result = await runToolContract(biorxivGetPublishedVersionTool, { doi: MED_EARLY });
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'upstream_unavailable' } },
+    });
+    expect(textOf(result)).toContain('includes the DOI and revision');
+    expect(head).toHaveBeenCalledTimes(1);
+    expect(mockGetPublishedVersion).not.toHaveBeenCalled();
+  });
+
+  it('does not infer a version from the PDF date when two revisions are on record', async () => {
+    head
+      .mockResolvedValueOnce(new Response(null, { status: 403 }))
+      .mockResolvedValueOnce(
+        new Response(null, { headers: { 'content-type': 'application/pdf' } }),
+      );
+    mockGetDetails.mockImplementation(async (doi: string) =>
+      doi === BIO_DOI
+        ? [
+            { doi, version: '1', date: '2024-05-01' },
+            { doi, version: '2', date: '2024-06-10' },
+          ]
+        : [],
+    );
+    const result = await runToolContract(biorxivGetPreprintTool, { dois: [BIO_EARLY] });
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'upstream_unavailable' } },
+    });
+    expect(textOf(result)).toContain('includes the DOI and revision');
+    expect(mockGetDetails).toHaveBeenCalledTimes(2);
+  });
+
+  it('reports 429 with its wait, without probing the PDF or details', async () => {
+    head.mockResolvedValueOnce(
+      new Response(null, { status: 429, headers: { 'retry-after': '30' } }),
+    );
+    const result = await runToolContract(biorxivGetPreprintTool, { dois: [MED_EARLY] });
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'rate_limited', retryAfter: 30 } },
+    });
+    expect(textOf(result)).toContain('30 seconds');
+    expect(head).toHaveBeenCalledTimes(1);
+    expect(mockGetDetails).not.toHaveBeenCalled();
+  });
+
+  it('classifies two publisher 404s as a confirmed miss', async () => {
+    head.mockResolvedValue(new Response(null, { status: 404 }));
+    const result = await runToolContract(biorxivGetPreprintTool, { dois: [MED_EARLY] });
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'doi_not_found' } },
+    });
+    expect(textOf(result)).toContain('includes the DOI and revision');
+    expect(head).toHaveBeenCalledTimes(2);
+    expect(mockGetDetails).not.toHaveBeenCalled();
+  });
+
+  it('rejects a version option that conflicts with the linked revision', async () => {
+    head.mockResolvedValueOnce(
+      new Response(null, { status: 301, headers: { location: `/content/${MED_DOI}v2` } }),
+    );
+    const result = await runToolContract(biorxivGetFulltextTool, { doi: MED_EARLY, version: 1 });
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'version_conflict', doiVersion: '2', version: 1 } },
+    });
+    expect(textOf(result)).toContain('version v2');
+    expect(mockGetDetails).not.toHaveBeenCalled();
+  });
+
+  it('stops the publisher request on caller cancellation', async () => {
+    const controller = new AbortController();
+    const cancelled = new Error('cancelled by caller');
+    head.mockImplementationOnce(async (_url, init) => {
+      controller.abort(cancelled);
+      init?.signal?.throwIfAborted();
+      throw new Error('Expected an aborted publisher request');
+    });
+    const result = await runToolContract(
+      biorxivGetPreprintTool,
+      { dois: [MED_EARLY] },
+      {
+        context: { signal: controller.signal },
+      },
+    );
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.RequestCancelled, message: cancelled.message },
+    });
+    expect(head).toHaveBeenCalledTimes(1);
+    expect(mockGetDetails).not.toHaveBeenCalled();
+  });
+
+  it('checks only the first ten references at the 200-input boundary and preserves the remainder', async () => {
+    head.mockResolvedValue(new Response(null, { status: 404 }));
+    const dois = Array.from(
+      { length: 200 },
+      (_, offset) =>
+        `https://www.medrxiv.org/content/medrxiv/early/2026/08/17/${100000 + offset}.full.pdf?citation=1`,
+    );
+    const result = await runToolContract(biorxivGetPreprintTool, { dois });
+    expect(result.structuredContent).toMatchObject({ preprints: [], unprocessed: dois.slice(10) });
+    expect(textOf(result)).toContain(dois[199]);
+    expect(head).toHaveBeenCalledTimes(20);
   });
 });
