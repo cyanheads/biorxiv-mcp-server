@@ -25,6 +25,7 @@ await createApp({
   sessionMode: 'stateless',
   // Public hosted catalog — serve full landing inventory even when MCP_AUTH_MODE=jwt/oauth.
   landing: { requireAuth: false },
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   setup(core) {
     initBiorxivApiService(core.config, core.storage);
     initEuropePmcService(core.config, core.storage);
