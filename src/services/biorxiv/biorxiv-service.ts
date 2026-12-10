@@ -9,8 +9,8 @@
  * category filter the API ignored or whose funder ROR ID it does not know. All
  * methods retry with exponential backoff inside the calling tool's deadline,
  * which bounds every attempt and backoff. Parses and normalizes raw JSON into
- * domain types, keeping a record's funder awards but not its funder names and
- * ROR IDs. Retries an HTML error page and an answer without
+ * domain types, keeping awards and exposing funder names and ROR IDs only
+ * on /funder rows. Retries an HTML error page and an answer without
  * its `collection` array — an incomplete response, never an empty result — and
  * classifies an origin rate limit (HTTP 429) as its own retryable
  * `rate_limited` condition carrying the parsed `Retry-After` wait — never the
@@ -28,6 +28,7 @@ import {
   type CallDeadline,
   describeWait,
   detectHtmlError,
+  normalizeRorId,
   normalizeUpstreamText,
   parseRetryAfterSeconds,
   retryWithinBudget,
@@ -37,15 +38,18 @@ import type {
   BiorxivServer,
   CategoryTaxonomy,
   ListingFilters,
+  ListingPreprint,
   ListingResult,
   PreprintRevision,
   PublishedListingResult,
   PublishedListingSource,
   PublishedVersion,
   RawDetailsResponse,
+  RawFunderEntry,
   RawPreprintRevision,
   RawPublishedRecord,
   RawPublishedResponse,
+  ServerParam,
 } from './types.js';
 
 // ─── Hardcoded category taxonomy ─────────────────────────────────────────────
@@ -155,6 +159,27 @@ function apiCategory(category: string): string {
 // Pre-built sets for O(1) category membership checks, keyed by API spelling
 const BIORXIV_CATEGORIES = new Set(CATEGORIES.biorxiv.map(apiCategory));
 const MEDRXIV_CATEGORIES = new Set(CATEGORIES.medrxiv.map(apiCategory));
+
+const CATEGORY_EDIT_DISTANCE = 2;
+
+/** The length check bounds both dimensions of the edit matrix by the taxonomy name. */
+function categoryEditDistance(key: string, name: string): number {
+  if (Math.abs(key.length - name.length) > CATEGORY_EDIT_DISTANCE) return Infinity;
+  let previous = Array.from({ length: name.length + 1 }, (_, j) => j);
+  let distance = name.length;
+  for (const [index, character] of key.split('').entries()) {
+    let diagonal = index;
+    let left = index + 1;
+    previous = previous.map((above, column) => {
+      if (column === 0) return left;
+      left = Math.min(left + 1, above + 1, diagonal + Number(character !== name[column - 1]));
+      diagonal = above;
+      return left;
+    });
+    distance = left;
+  }
+  return distance;
+}
 
 /**
  * The `messages[0].category` echo for a listing the API did not filter. It
@@ -317,18 +342,37 @@ function normalizeRevision(
   if (raw.jatsxml) rev.jatsxmlUrl = raw.jatsxml;
   const abstract = withAbstract ? normalizeUpstreamText(raw.abstract) : undefined;
   if (abstract) rev.abstract = abstract;
-  // Only the awards are kept; records expose no funder name or ROR ID.
+  // /details funder names and IDs were historically misattributed.
   if (Array.isArray(raw.funder)) {
     const awards = new Set<string>();
     for (const { award } of raw.funder) {
-      const value = typeof award === 'string' ? award.trim() : '';
-      if (value && !AWARD_PLACEHOLDER.test(value)) awards.add(value);
+      const value = normalizeAward(award);
+      if (value) awards.add(value);
     }
     if (awards.size > 0) rev.awards = [...awards];
   }
   // Normalize "NA" to absent — callers should check undefined, not "NA"
   if (raw.published && raw.published !== 'NA') rev.publishedJournalDoi = raw.published;
   return rev;
+}
+
+function normalizeAward(award: unknown): string | undefined {
+  const value = typeof award === 'string' ? award.trim() : '';
+  return value && !AWARD_PLACEHOLDER.test(value) ? value : undefined;
+}
+
+/** Each named entry keeps its own award and validated ROR ID, independent of the filter. */
+function listingFunders(entries: RawFunderEntry[]): NonNullable<ListingPreprint['funders']> {
+  const funders: NonNullable<ListingPreprint['funders']> = [];
+  for (const entry of entries) {
+    const name = typeof entry.name === 'string' ? entry.name.trim() : '';
+    if (!name || AWARD_PLACEHOLDER.test(name)) continue;
+    const id = typeof entry.id === 'string' ? entry.id.trim() : '';
+    const rorId = /^https?:\/\/ror\.org\//i.test(id) ? normalizeRorId(id) : undefined;
+    const award = normalizeAward(entry.award);
+    funders.push({ name, ...(rorId && { rorId }), ...(award && { award }) });
+  }
+  return funders;
 }
 
 /**
@@ -402,6 +446,31 @@ export class BiorxivApiService {
     const key = apiCategory(category);
     if (server === 'both') return BIORXIV_CATEGORIES.has(key) || MEDRXIV_CATEGORIES.has(key);
     return (server === 'biorxiv' ? BIORXIV_CATEGORIES : MEDRXIV_CATEGORIES).has(key);
+  }
+
+  /** Up to three canonical names for a local validation error, in the effective server scope. */
+  suggestCategories(category: string, server: ServerParam): string[] {
+    const key = apiCategory(category);
+    if (!key) return [];
+    const names =
+      server === 'both' ? [...CATEGORIES.biorxiv, ...CATEGORIES.medrxiv] : CATEGORIES[server];
+    const seen = new Set<string>();
+    const ranked: { name: string; distance: number }[] = [];
+    for (const name of names) {
+      const normalized = apiCategory(name);
+      if (seen.has(normalized)) continue;
+      seen.add(normalized);
+      const distance =
+        normalized.startsWith(key) || key.startsWith(normalized)
+          ? 0
+          : categoryEditDistance(key, normalized);
+      if (distance <= CATEGORY_EDIT_DISTANCE) ranked.push({ name, distance });
+    }
+    // Stable sorting retains taxonomy order within a prefix or distance tie.
+    return ranked
+      .sort((a, b) => a.distance - b.distance)
+      .slice(0, 3)
+      .map(({ name }) => name);
   }
 
   /**
@@ -489,9 +558,12 @@ export class BiorxivApiService {
         const total = parseCount(msg?.total) ?? 0;
         // Each row keeps its abstract — its preprint's latest-revision abstract,
         // since no row says whether a later revision exists.
-        const preprints = data.collection
-          .slice(0, limit)
-          .map((raw) => normalizeRevision(raw, server));
+        const preprints = data.collection.slice(0, limit).map((raw): ListingPreprint => {
+          const revision = normalizeRevision(raw, server);
+          if (!funder || !Array.isArray(raw.funder)) return revision;
+          const funders = listingFunders(raw.funder);
+          return funders.length ? { ...revision, funders } : revision;
+        });
         const newPreprints = parseCount(msg?.count_new_papers);
         const categoryIgnored = !!category && msg?.category === UNFILTERED_ECHO;
         const funderNotFound = !!funder && msg?.status === FUNDER_NOT_FOUND;

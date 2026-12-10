@@ -124,6 +124,53 @@ describe('biorxiv_list_recent — category filtering against the live listing en
     vi.useRealTimers();
   });
 
+  it.each(['quantumbiology', '/_-', 'x'.repeat(5000)])(
+    'retains the taxonomy error and recovery when no name qualifies',
+    async (category) => {
+      const result = await run({ server: 'biorxiv', category });
+      expect(result.isError).toBe(true);
+      expect(structured(result).error).toMatchObject({
+        message: `Category "${category}" is not valid for biorxiv.`,
+        data: {
+          reason: 'invalid_category',
+          recovery: {
+            hint: 'Call biorxiv_list_categories to get valid category strings and retry.',
+          },
+        },
+      });
+      expect(text(result)).toContain('Call biorxiv_list_categories');
+      expect(http.calls).toHaveLength(0);
+    },
+  );
+
+  it.each([
+    [{ server: 'biorxiv', category: 'BIOINFORMATIC' }, ['Bioinformatics']],
+    [{ server: 'both', category: 'genetic' }, ['Genetics', 'Genetic and Genomic Medicine']],
+    [{ server: 'both', category: 'genetic', funder: '01cwqze88' }, ['Genetics']],
+    [{ server: 'medrxiv', category: 'genetic' }, ['Genetic and Genomic Medicine']],
+    [{ server: 'both', category: 'patholog' }, ['Pathology']],
+    [{ server: 'medrxiv', category: 'hiv-aid' }, ['HIV/AIDS']],
+    [{ server: 'biorxiv', category: 'genetcs' }, ['Genetics']],
+    [{ server: 'biorxiv', category: 'genetics and evolution' }, ['Genetics']],
+    [{ server: 'biorxiv', category: 'bio' }, ['Biochemistry', 'Bioengineering', 'Bioinformatics']],
+  ])('suggests ranked taxonomy names on both surfaces for %j', async (input, names) => {
+    const result = await run(input);
+    const suggestion = `Did you mean ${names.join(', ')}?`;
+    expect(structured(result).error).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      message: expect.stringContaining(suggestion),
+      data: {
+        reason: 'invalid_category',
+        recovery: { hint: expect.stringContaining('biorxiv_list_categories') },
+      },
+    });
+    expect(text(result)).toContain(suggestion);
+    expect(text(result).indexOf(suggestion)).toBeLessThan(
+      text(result).indexOf('biorxiv_list_categories'),
+    );
+    expect(http.calls).toHaveLength(0);
+  });
+
   // ── API spelling (#45) ─────────────────────────────────────────────────────
 
   it('sends HIV/AIDS as "hiv aids" and returns the filtered medRxiv page (#45)', async () => {
@@ -290,6 +337,7 @@ describe('biorxiv_list_recent — category filtering against the live listing en
     const rendered = text(result);
     expect(rendered).toContain('Recovery:');
     expect(rendered).toContain('(reason invalid_category)');
+    expect(rendered).not.toContain('Did you mean');
     // None of the unfiltered page reaches the caller
     expect(rendered).not.toContain('record 1');
   });

@@ -31,8 +31,8 @@ const NSF = '021nxhr62';
 /** The live `messages[0].funder` echo for an NSF-filtered page. */
 const NSF_ECHO = 'National Science Foundation : https://ror.org/021nxhr62';
 
-/** A live NSF-filtered record: the funder array names a hospital, the award is NSF's. */
-const NSF_RECORD = {
+/** Historical details fixture. Its funder name was misattributed, but its award is NSF's. */
+const HISTORICAL_DETAILS_RECORD = {
   doi: '10.1101/2026.08.04.000001',
   title: 'Root hair growth under phosphate limitation',
   date: '2026-08-04',
@@ -44,6 +44,18 @@ const NSF_RECORD = {
     {
       name: 'Mitsubishi Kyoto Hospital',
       id: 'https://ror.org/053658081',
+      'id-type': 'ROR',
+      award: 'IOS2402645',
+    },
+  ],
+};
+
+const NSF_RECORD = {
+  ...HISTORICAL_DETAILS_RECORD,
+  funder: [
+    {
+      name: 'U.S. National Science Foundation',
+      id: 'https://ror.org/021nxhr62',
       'id-type': 'ROR',
       award: 'IOS2402645',
     },
@@ -105,14 +117,15 @@ function answer(legs: Partial<Record<Server, Leg>>): void {
   http.route({
     match: (request) => new URL(request.url).hostname === 'api.biorxiv.org',
     respond: (request) => {
-      const server = new URL(request.url).pathname.split('/')[2] as Server;
+      const [, endpoint, serverName] = new URL(request.url).pathname.split('/');
+      const server = serverName as Server;
       const leg = legs[server];
       if (!leg) throw new Error(`unexpected request to ${server}: ${request.url}`);
       const records = leg.records ?? (leg.messages.status === 'ok' ? 1 : 0);
       return Response.json({
         messages: [leg.messages],
         collection: Array.from({ length: records }, (_, i) => ({
-          ...NSF_RECORD,
+          ...(endpoint === 'funder' ? NSF_RECORD : HISTORICAL_DETAILS_RECORD),
           doi: `10.1101/2026.08.04.${String(i + 1).padStart(6, '0')}`,
         })),
       });
@@ -151,7 +164,7 @@ function text(result: Awaited<ReturnType<typeof run>>): string {
 
 function structured(result: Awaited<ReturnType<typeof run>>) {
   return result.structuredContent as {
-    preprints: { doi: string; awards?: string[]; funder?: unknown }[];
+    preprints: { doi: string; awards?: string[]; funders?: unknown }[];
     pagination: Partial<
       Record<Server, { cursor: number; total: number; newPreprints?: number; exhausted?: boolean }>
     >;
@@ -197,7 +210,7 @@ describe('biorxiv_list_recent — funder filter against the live listing envelop
     expect(sent()).toEqual({ biorxiv: {} });
   });
 
-  it('returns the filtered page on both surfaces, with awards and no funder name', async () => {
+  it('returns the filtered page on both surfaces, with awards', async () => {
     answer({ biorxiv: { messages: LIVE.nsf, records: 30 } });
     const result = await run({ server: 'biorxiv', funder: NSF });
 
@@ -218,8 +231,6 @@ describe('biorxiv_list_recent — funder filter against the live listing envelop
       '**bioRxiv:** page offset 0, total 282, 194 new preprints — next cursor: 30',
     );
     expect(rendered).toMatch(/^\*\*Awards:\*\* IOS2402645$/m);
-    expect(rendered).not.toContain('Mitsubishi');
-    expect(JSON.stringify(result.structuredContent)).not.toContain('Mitsubishi');
   });
 
   // ── Local validation ────────────────────────────────────────────────────────
@@ -272,6 +283,9 @@ describe('biorxiv_list_recent — funder filter against the live listing envelop
       '/details/biorxiv/2026-08-01/2026-08-31/0/json',
       '/details/medrxiv/2026-08-01/2026-08-31/0/json',
     ]);
+    expect(structured(result).preprints[0]).toMatchObject({ awards: ['IOS2402645'] });
+    expect(structured(result).preprints[0]).not.toHaveProperty('funders');
+    expect(text(result)).not.toContain('Mitsubishi');
     // No funder note: only the rows left past the page qualify it.
     expect(structured(result).notice).toBe(
       "More rows remain past this page on bioRxiv (next cursor 1) and medRxiv (next cursor 1) — pass a server's nextCursor as cursor to continue it.",
@@ -427,7 +441,7 @@ describe('biorxiv_list_recent — funder filter against the live listing envelop
  */
 const NIH = '01cwqze88';
 const NIH_ECHO = 'National Institutes of Health : https://ror.org/01cwqze88';
-const NIH_ROWS = Array.from({ length: 73 }, (_, i) => ({
+const nihRow = (i: number) => ({
   doi: `10.64898/2026.10.01.${String(700_000 + i)}`,
   title: `NIH-linked preprint ${i + 1}`,
   date: '2026-10-01',
@@ -443,7 +457,8 @@ const NIH_ROWS = Array.from({ length: 73 }, (_, i) => ({
       award: i < 71 ? `R01GM${String(100_000 + i)}` : 'NA',
     },
   ],
-}));
+});
+const NIH_ROWS = Array.from({ length: 73 }, (_, i) => nihRow(i));
 
 /**
  * Serve `rows` as /funder does: 30 rows from any row offset, the interval's
@@ -492,6 +507,69 @@ describe('biorxiv_list_recent — paging a funder listing', () => {
   });
 
   const week = { server: 'biorxiv', start_date: '2026-10-01', end_date: '2026-10-07', funder: NIH };
+
+  it('attributes awards to named funders from the continued page on both surfaces', async () => {
+    const rows = [
+      nihRow(0),
+      {
+        ...nihRow(1),
+        funder: [
+          {
+            name: 'National Institutes of Health',
+            id: 'https://ror.org/01cwqze88',
+            'id-type': 'ROR',
+            award: 'R01GM100001',
+          },
+          {
+            name: 'Alfred P. Sloan Foundation',
+            id: 'https://ror.org/052csg198',
+            'id-type': 'ROR',
+            award: 'NA',
+          },
+          {
+            name: 'Science Foundation',
+            id: 'https://ror.org/0',
+            'id-type': 'ROR',
+            award: 'R01GM100001',
+          },
+          {
+            name: 'Advanced Research Projects Agency for Health',
+            id: '',
+            'id-type': 'ROR',
+            award: '',
+          },
+          { name: 'Other Fund*', id: 'https://ror.org/01cwqze89', 'id-type': 'ROR', award: 'N/A' },
+          { name: '', id: 'https://ror.org/01cwqze88', 'id-type': 'ROR', award: 'R01GM100002' },
+        ],
+      },
+      { ...nihRow(2), funder: [{ name: '', id: '', 'id-type': 'ROR', award: '' }] },
+    ];
+    serveFunder(rows, 'all');
+    const firstPage = await run({ ...week, limit: 1 });
+    expect(structured(firstPage).pagination.biorxiv).toMatchObject({ nextCursor: 1 });
+    const result = await run({ ...week, cursor: 1, limit: 2 });
+    expect(paths()[1]).toMatch(/\/1\/json$/);
+    expect(structured(result).preprints[0]?.awards).toEqual(['R01GM100001', 'R01GM100002']);
+    expect(structured(result).preprints[0]?.funders).toEqual([
+      { name: 'National Institutes of Health', rorId: '01cwqze88', award: 'R01GM100001' },
+      { name: 'Alfred P. Sloan Foundation', rorId: '052csg198' },
+      { name: 'Science Foundation', award: 'R01GM100001' },
+      { name: 'Advanced Research Projects Agency for Health' },
+      { name: 'Other Fund*' },
+    ]);
+    expect(structured(result).preprints[1]).not.toHaveProperty('funders');
+    const rendered = text(result);
+    expect(rendered).toContain(
+      'National Institutes of Health ([01cwqze88](https://ror.org/01cwqze88)) — R01GM100001',
+    );
+    expect(rendered).toContain(
+      'Alfred P. Sloan Foundation ([052csg198](https://ror.org/052csg198))',
+    );
+    expect(rendered).toContain('Science Foundation — R01GM100001');
+    expect(rendered).toContain('Advanced Research Projects Agency for Health');
+    expect(rendered).toContain('Other Fund\\*');
+    expect(rendered).not.toContain('01cwqze89');
+  });
 
   it('walks every NIH revision of the week at cursors 0, 30, and 60, with awards and the new-preprint count on each page', async () => {
     serveFunder(NIH_ROWS, 'all');

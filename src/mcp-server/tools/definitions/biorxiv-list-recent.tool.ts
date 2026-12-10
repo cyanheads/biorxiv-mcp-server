@@ -5,12 +5,14 @@
  * query param, in the API's lowercase spelling. The API answers a category it
  * does not filter on with its unfiltered listing (echoing category "all"), so
  * such a leg is dropped with a notice, and a call left with no filtered page
- * raises invalid_category. A funder filter (a ROR ID, normalized and
+ * raises invalid_category. Locally rejected categories may suggest close
+ * matches in the effective taxonomy. A funder filter (a ROR ID, normalized and
  * checksum-validated before any call) reads the API's funder listing, with the
  * ID as a path segment, and combines with category; only bioRxiv records carry
  * funder data, so it narrows server="both" to bioRxiv with a notice and is
  * rejected with server="medrxiv". An ID the API holds no funder record for
- * raises invalid_funder rather than reading as an empty page.
+ * raises invalid_funder rather than reading as an empty page. Funder listing
+ * rows include the named funding entries bioRxiv reports.
  * The API serves 30 rows a page from any row offset and takes no size
  * parameter, so each server returns the first `limit` rows (default 30) of its
  * page from `cursor`, sliced in the service before rows are normalized, and
@@ -43,8 +45,8 @@ import { type ServerFailure, serverFailure } from '@/mcp-server/tools/utils/serv
 import { getBiorxivApiService } from '@/services/biorxiv/biorxiv-service.js';
 import type {
   BiorxivServer,
+  ListingPreprint,
   ListingResult,
-  PreprintRevision,
   ServerPaginationState,
   ServerParam,
 } from '@/services/biorxiv/types.js';
@@ -75,7 +77,7 @@ function serverLabels(servers: readonly BiorxivServer[]): string {
 // Upstream free text is escaped as it is interpolated so it renders literally —
 // the abstract opens its own line, where `1. ` would start a list. DOIs and
 // URLs stay raw because agents copy them back into calls.
-function formatPreprint(p: PreprintRevision): string {
+function formatPreprint(p: ListingPreprint): string {
   const lines: string[] = [];
   lines.push(`### ${p.title ? escapeMarkdown(p.title) : p.doi}`);
   lines.push(`**DOI:** ${p.doi}`);
@@ -91,6 +93,14 @@ function formatPreprint(p: PreprintRevision): string {
   if (p.authorCorrespondingInstitution)
     lines.push(`**Institution:** ${escapeMarkdown(p.authorCorrespondingInstitution)}`);
   if (p.awards) lines.push(`**Awards:** ${escapeMarkdown(p.awards.join('; '))}`);
+  if (p.funders) {
+    lines.push('**Funders:**');
+    for (const { name, rorId, award } of p.funders) {
+      const link = rorId ? ` ([${rorId}](https://ror.org/${rorId}))` : '';
+      const awardText = award ? ` — ${escapeMarkdownInline(award)}` : '';
+      lines.push(`- ${escapeMarkdownInline(name)}${link}${awardText}`);
+    }
+  }
   if (p.jatsxmlUrl) lines.push(`**JATS XML:** ${p.jatsxmlUrl}`);
   if (p.publishedJournalDoi) lines.push(`**Published DOI:** ${p.publishedJournalDoi}`);
   if (p.abstract) lines.push(`\n${escapeMarkdown(p.abstract)}`);
@@ -186,7 +196,27 @@ export const biorxivListRecentTool = tool('biorxiv_list_recent', {
               .array(z.string().describe('One award value as upstream records it.'))
               .optional()
               .describe(
-                'Grant award numbers from the funding statement, verbatim and deduplicated — one value can hold several grants run together without a separator. Present only on rows listed under a funder filter, the one listing api.biorxiv.org sends funding data on, and absent there when a row has none. Funder names are not included.',
+                'Grant award numbers from the funding statement, verbatim and deduplicated — one value can hold several grants run together without a separator. The funder listing returns these for rows with awards.',
+              ),
+            funders: z
+              .array(
+                z
+                  .object({
+                    name: z.string().describe('Funder name as reported by bioRxiv.'),
+                    rorId: z
+                      .string()
+                      .optional()
+                      .describe('Bare ROR ID when bioRxiv supplies a valid identifier.'),
+                    award: z
+                      .string()
+                      .optional()
+                      .describe('Award value associated with this entry, kept as one string.'),
+                  })
+                  .describe('One named funder entry reported by bioRxiv.'),
+              )
+              .optional()
+              .describe(
+                'Named funding associations in upstream order. Present on rows from the bioRxiv funder listing when it identifies a funder.',
               ),
             publishedJournalDoi: z
               .string()
@@ -341,7 +371,7 @@ export const biorxivListRecentTool = tool('biorxiv_list_recent', {
     {
       reason: 'invalid_category',
       code: JsonRpcErrorCode.ValidationError,
-      when: "The category is not in the requested server's taxonomy, or api.biorxiv.org ignored it and returned the unfiltered listing on every server that answered.",
+      when: 'The category is outside the effective server taxonomy, which may yield spelling suggestions, or api.biorxiv.org ignored it and returned the unfiltered listing on every server that answered.',
       recovery: 'Call biorxiv_list_categories to get valid category strings and retry.',
     },
     {
@@ -424,9 +454,11 @@ export const biorxivListRecentTool = tool('biorxiv_list_recent', {
     if (category && !service.isValidCategory(category, target)) {
       const serverLabel = target === 'both' ? 'bioRxiv or medRxiv' : target;
       const scope = target === input.server ? '' : ' (a funder filter queries bioRxiv only)';
+      const names = service.suggestCategories(category, target);
+      const suggestion = names.length ? ` Did you mean ${names.join(', ')}?` : '';
       throw ctx.fail(
         'invalid_category',
-        `Category "${category}" is not valid for ${serverLabel}${scope}.`,
+        `Category "${category}" is not valid for ${serverLabel}${scope}.${suggestion}`,
       );
     }
     const filters = { category, funder };
@@ -502,7 +534,7 @@ export const biorxivListRecentTool = tool('biorxiv_list_recent', {
       };
     }
 
-    let allPreprints: PreprintRevision[] = [];
+    let allPreprints: ListingPreprint[] = [];
 
     // The API answers a category it does not filter on with its unfiltered
     // listing, echoing category "all". That page is never returned as filtered:
@@ -773,7 +805,7 @@ export const biorxivListRecentTool = tool('biorxiv_list_recent', {
     lines.push(`\n## Preprints (${result.preprints.length} shown)`);
     for (const p of result.preprints) {
       lines.push('');
-      lines.push(formatPreprint(p as PreprintRevision));
+      lines.push(formatPreprint(p as ListingPreprint));
     }
 
     return [{ type: 'text', text: lines.join('\n') }];

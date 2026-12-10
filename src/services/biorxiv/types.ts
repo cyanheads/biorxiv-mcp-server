@@ -15,9 +15,8 @@ export type ServerParam = BiorxivServer | 'both';
 // ─── Raw API shapes ─────────────────────────────────────────────────────────
 
 /**
- * A funder entry in the bioRxiv API funder array. Only `award` is read:
- * records expose no funder name or ID (on `/details`, `name` and `id` named
- * an unrelated organization).
+ * A funder entry in the bioRxiv API funder array. Names and IDs are reliable
+ * enough to relay from `/funder` only. Historical `/details` arrays misattributed them.
  */
 export interface RawFunderEntry {
   award?: string;
@@ -146,6 +145,11 @@ export interface PreprintRevision {
   version?: string;
 }
 
+/** Funding associations as reported by the dedicated funder endpoint. */
+export interface ListingPreprint extends PreprintRevision {
+  funders?: { name: string; rorId?: string; award?: string }[];
+}
+
 /** Pagination metadata for a single server */
 export interface ServerPaginationState {
   cursor: number;
@@ -185,7 +189,7 @@ export interface ListingResult {
    */
   funderNotFound?: true;
   pagination: ServerPaginationState;
-  preprints: PreprintRevision[];
+  preprints: ListingPreprint[];
 }
 
 /** Crosswalk record from the /pubs endpoint */

@@ -30,6 +30,7 @@ vi.mock('@/services/biorxiv/biorxiv-service.js', () => ({
   getBiorxivApiService: () => ({
     getListing: mockGetListing,
     isValidCategory: mockIsValidCategory,
+    suggestCategories: () => [],
   }),
 }));
 
