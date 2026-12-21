@@ -128,7 +128,7 @@ services/shared.ts extraction, search-preprints format() simplification, mcp-ts-
 
 ## [0.1.7](changelog/0.1.x/0.1.7.md) — 2026-05-24
 
-Fix server=\"both\" category routing and medRxiv DOI enrichment.
+Fix server="both" category routing and medRxiv DOI enrichment.
 
 ## [0.1.6](changelog/0.1.x/0.1.6.md) — 2026-05-23
 
