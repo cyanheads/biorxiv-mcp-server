@@ -1,36 +1,7 @@
 /**
- * @fileoverview Domain types for the EuropePMC service. Covers raw API shapes
- * from the EuropePMC REST search endpoint and normalized domain types used by
- * the search_preprints tool handler.
+ * @fileoverview Normalized EuropePMC search results and paging limits.
  * @module services/europe-pmc/types
  */
-
-// ─── Raw API shapes ─────────────────────────────────────────────────────────
-
-/**
- * A single result from the EuropePMC search endpoint. `abstractText` appears only
- * under `resultType=core`; the `lite` result type never carries it.
- */
-export interface RawEuropePmcResult {
-  abstractText?: string;
-  authorString?: string;
-  doi?: string;
-  firstPublicationDate?: string;
-  id?: string;
-  source?: string;
-  title?: string;
-}
-
-/** Envelope returned by the EuropePMC search endpoint */
-export interface RawEuropePmcSearchResponse {
-  hitCount?: number;
-  nextCursorMark?: string;
-  resultList?: {
-    result?: RawEuropePmcResult[];
-  };
-}
-
-// ─── Domain types ────────────────────────────────────────────────────────────
 
 /** Default number of ranked rows requested per page. */
 export const DEFAULT_SEARCH_LIMIT = 10;

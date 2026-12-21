@@ -23,6 +23,7 @@ import {
   getBiorxivFullTextService,
   initBiorxivFullTextService,
 } from '@/services/biorxiv-fulltext/biorxiv-fulltext-service.js';
+import { initEuropePmcService } from '@/services/europe-pmc/europe-pmc-service.js';
 import { startCallDeadline } from '@/services/shared.js';
 
 const WEB_BASE = 'https://www.medrxiv.org';
@@ -124,6 +125,25 @@ const SPARSE_ARTICLE = highwirePage(
 );
 
 const http = createFetchMock();
+const PMC = 'https://www.ebi.ac.uk/europepmc/webservices/rest';
+const PMC_XML = `${PMC}/PPR12345/fullTextXML?format=xml`;
+const hit = { id: 'PPR12345', source: 'PPR', doi: DOI, inEPMC: 'Y' };
+const license = 'https://creativecommons.org/licenses/by/4.0/';
+const articleId = `<article-id pub-id-type="doi">${DOI}</article-id>`;
+const revision =
+  '<article-version-alternatives><article-version article-version-type="status">preprint</article-version><article-version article-version-type="number">1</article-version></article-version-alternatives>';
+const pmcArticle = JATS_ARTICLE.replace(
+  '<article-meta>',
+  `<article-meta xmlns:ali="http://www.niso.org/schemas/ali/1.0/">${articleId}${revision}<permissions><license><ali:license_ref>${license}</ali:license_ref></license></permissions>`,
+);
+function search(response: () => Response = () => Response.json({ resultList: { result: [] } })) {
+  http.route({
+    match: (request) =>
+      request.url.startsWith(`${PMC}/search?`) &&
+      new URL(request.url).searchParams.get('query') === `DOI:"${DOI}" AND SRC:PPR`,
+    respond: response,
+  });
+}
 
 function serveArticle(html: string): void {
   http.route({
@@ -141,6 +161,7 @@ describe('biorxiv_get_fulltext wordCount', { timeout: 30_000 }, () => {
     medrxivRevisions = numberedRevisions;
     http.reset();
     http.install();
+    initEuropePmcService({} as AppConfig, {} as StorageService);
     initBiorxivFullTextService({} as AppConfig, {} as StorageService);
   });
 
@@ -189,6 +210,8 @@ describe('biorxiv_get_fulltext wordCount', { timeout: 30_000 }, () => {
       remainingChars: 0,
     });
     expect(rest).not.toHaveProperty('omittedTables');
+    expect(rest).not.toHaveProperty('provider');
+    expect(rest).not.toHaveProperty('license');
     const content = first.content + rest.content;
     expect(content).toContain('Neighborhood parks');
     expect(content).toContain('Several parks had mature oaks.');
@@ -268,6 +291,7 @@ describe('biorxiv_get_fulltext wordCount', { timeout: 30_000 }, () => {
   ])('routes %s XML to metadata and retries on the next call', async (_label, xml) => {
     http.route({ match: HTML_URL, respond: () => new Response(null, { status: 403 }) });
     http.route({ match: JATS_URL, respond: () => new Response(xml) });
+    search();
     for (let attempt = 0; attempt < 2; attempt++) {
       const reply = await runToolContract(biorxivGetFulltextTool, { doi: DOI, version: 1 });
       expect(reply.isError).toBe(true);
@@ -275,9 +299,16 @@ describe('biorxiv_get_fulltext wordCount', { timeout: 30_000 }, () => {
         .map((block) => (block.type === 'text' ? block.text : ''))
         .join('\n');
       expect(text).toContain('fulltext_unavailable');
+      expect(text).toContain('did not yield a readable body');
+      expect(text).toContain(HTML_URL);
+      expect(text).toContain(JATS_URL);
+      expect(reply.structuredContent).toMatchObject({
+        error: { data: { jatsSourceUrl: JATS_URL } },
+      });
+      expect(reply.structuredContent).not.toHaveProperty('error.data.jatsStatus');
       expect(text).toContain('biorxiv_get_preprint');
     }
-    expect(http.calls).toHaveLength(4);
+    expect(http.calls).toHaveLength(6);
   });
 
   it.each([
@@ -291,9 +322,375 @@ describe('biorxiv_get_fulltext wordCount', { timeout: 30_000 }, () => {
       match: JATS_URL,
       respond: () => new Response(null, { status: 302, headers: { location } }),
     });
+    search();
     const reply = await runToolContract(biorxivGetFulltextTool, { doi: DOI, version: 1 });
     expect(reply.isError).toBe(true);
-    expect(http.calls).toHaveLength(2);
+    expect(JSON.stringify(reply)).not.toContain(location);
+    expect(http.calls).toHaveLength(3);
+  });
+
+  it('omits query credentials and fragments from publisher XML diagnostics', async () => {
+    const signedUrl = `${JATS_URL}?token=private-query#private-fragment`;
+    medrxivRevisions = [{ doi: DOI, version: '1', server: 'medrxiv', jatsxmlUrl: signedUrl }];
+    http.route({ match: HTML_URL, respond: () => new Response(null, { status: 403 }) });
+    http.route({
+      match: (request) => request.url.startsWith(JATS_URL),
+      respond: () => new Response(null, { status: 403 }),
+    });
+    search();
+    const reply = await runToolContract(biorxivGetFulltextTool, { doi: DOI, version: 1 });
+    expect(reply.structuredContent).toMatchObject({
+      error: { data: { jatsSourceUrl: JATS_URL, jatsStatus: 403 } },
+    });
+    expect(JSON.stringify(reply)).not.toContain('private-');
+  });
+
+  it('keeps the HTML refusal and metadata recovery on a publisher XML miss', async () => {
+    http.route({ match: HTML_URL, respond: () => new Response(null, { status: 403 }) });
+    http.route({ match: JATS_URL, respond: () => new Response(null, { status: 404 }) });
+    search();
+    const reply = await runToolContract(biorxivGetFulltextTool, { doi: DOI, version: 1 });
+    expect(reply.structuredContent).toMatchObject({
+      error: {
+        message: expect.stringContaining('HTTP 403'),
+        data: {
+          sourceUrl: HTML_URL,
+          reason: 'fulltext_unavailable',
+          recovery: { hint: expect.stringContaining('biorxiv_get_preprint') },
+        },
+      },
+    });
+  });
+
+  it.each([403, 404, 410, 451, 400])(
+    'reports the JATS HTTP %i alongside the refused HTML',
+    async (status) => {
+      http.route({ match: HTML_URL, respond: () => new Response(null, { status: 403 }) });
+      http.route({ match: JATS_URL, respond: () => new Response(null, { status }) });
+      search();
+      const reply = await runToolContract(biorxivGetFulltextTool, { doi: DOI, version: 1 });
+      expect(reply.structuredContent).toMatchObject({
+        error: {
+          data: {
+            reason: 'fulltext_unavailable',
+            sourceUrl: HTML_URL,
+            jatsSourceUrl: JATS_URL,
+            jatsStatus: status,
+          },
+        },
+      });
+      expect(reply.content).toContainEqual(
+        expect.objectContaining({
+          text: expect.stringContaining(`JATS XML source returned HTTP ${status}`),
+        }),
+      );
+      for (const url of [HTML_URL, JATS_URL]) {
+        expect(reply.content).toContainEqual(
+          expect.objectContaining({ text: expect.stringContaining(url) }),
+        );
+      }
+    },
+  );
+
+  it('serves a matching Europe PMC revision across cached pages', async () => {
+    http.route({ match: HTML_URL, respond: () => new Response('<title>Just a moment...</title>') });
+    http.route({ match: JATS_URL, respond: () => new Response(null, { status: 403 }) });
+    search(() => Response.json({ resultList: { result: [{ ...hit, id: '../wrong' }, hit] } }));
+    http.route({ match: PMC_XML, respond: () => new Response(pmcArticle) });
+    const ctx = createMockContext({ errors: biorxivGetFulltextTool.errors });
+    const call = (offset: number) =>
+      biorxivGetFulltextTool.handler(
+        biorxivGetFulltextTool.input.parse({ doi: DOI, version: 1, offset, limit: 65 }),
+        ctx,
+      );
+    let offset = 0;
+    let content = '';
+    for (;;) {
+      const result = biorxivGetFulltextTool.output.parse(await call(offset));
+      expect(result).toMatchObject({
+        provider: 'europepmc',
+        license,
+        sourceUrl: PMC_XML,
+        contentFormat: 'jats-markdown',
+      });
+      const blocks = biorxivGetFulltextTool.format!(result);
+      for (const label of ['europepmc', license, PMC_XML, result.content])
+        expect(blocks).toContainEqual(
+          expect.objectContaining({ text: expect.stringContaining(label) }),
+        );
+      content += result.content;
+      offset += result.length;
+      if (!result.hasMore) break;
+    }
+    expect(content).toContain('graphic-only');
+    expect(content).toContain('Neighborhood parks');
+    await expect(call(offset)).rejects.toMatchObject({ data: { reason: 'offset_out_of_range' } });
+    expect(http.calls).toHaveLength(4);
+  });
+
+  describe('Europe PMC after a publisher refusal', () => {
+    const call = () => runToolContract(biorxivGetFulltextTool, { doi: DOI, version: 1 });
+    const found = () => Response.json({ resultList: { result: [hit] } });
+    beforeEach(() => {
+      http.route({ match: HTML_URL, respond: () => new Response(null, { status: 403 }) });
+      http.route({ match: JATS_URL, respond: () => new Response(null, { status: 404 }) });
+    });
+
+    it.each([
+      { id: 'PPR12/../other' },
+      { source: 'MED' },
+      { doi: '10.1101/000000' },
+      { inEPMC: 'N' },
+      { inEPMC: null },
+    ])('does not download an ineligible hit %o', async (delta) => {
+      search(() => Response.json({ resultList: { result: [{ ...hit, ...delta }] } }));
+      expect((await call()).structuredContent).toMatchObject({
+        error: { data: { reason: 'fulltext_unavailable', jatsStatus: 404 } },
+      });
+      expect(http.calls).toHaveLength(3);
+    });
+
+    it.each([
+      ['missing XML', 404, ''],
+      ['foreign redirect', 302, ''],
+      ['empty XML', 200, ''],
+      ['missing body', 200, `${pmcArticle.split('<body>')[0]}</article>`],
+      ['foreign DOI', 200, pmcArticle.replace(DOI, '10.1101/999999')],
+      [
+        'conflicting DOI',
+        200,
+        pmcArticle.replace(articleId, articleId + articleId.replace(DOI, '10.1101/999999')),
+      ],
+      [
+        'conflicting version',
+        200,
+        pmcArticle.replace(revision, `${revision}<article-version>2</article-version>`),
+      ],
+      ['no version', 200, pmcArticle.replace(revision, '')],
+      [
+        'invalid version',
+        200,
+        pmcArticle.replace('>1</article-version>', '>1.5</article-version>'),
+      ],
+      [
+        'reference DOI',
+        200,
+        pmcArticle
+          .replace(articleId, '')
+          .replace(
+            '</article>',
+            `<back><ref-list><ref>${articleId}</ref></ref-list></back></article>`,
+          ),
+      ],
+      [
+        'subarticle version',
+        200,
+        pmcArticle
+          .replace(revision, '')
+          .replace(
+            '</article>',
+            `<sub-article><front-stub>${revision}</front-stub></sub-article></article>`,
+          ),
+      ],
+      [
+        'different version',
+        200,
+        pmcArticle.replace(revision, '<article-version>2</article-version>'),
+      ],
+    ] as const)('keeps publisher diagnostics on %s', async (label, status, xml) => {
+      search(found);
+      http.route({
+        match: PMC_XML,
+        respond: () => new Response(xml, { status, headers: { location: 'https://example.org' } }),
+      });
+      const reply = await call();
+      expect(reply.structuredContent).toMatchObject({
+        error: {
+          data: {
+            reason: 'fulltext_unavailable',
+            sourceUrl: HTML_URL,
+            jatsSourceUrl: JATS_URL,
+            jatsStatus: 404,
+          },
+        },
+      });
+      const text = reply.content.map((block) => (block.type === 'text' ? block.text : '')).join('');
+      expect(text).toContain('biorxiv_get_preprint');
+      expect(text.includes('Europe PMC has v2')).toBe(label === 'different version');
+      expect(http.calls).toHaveLength(4);
+    });
+
+    it('accepts verified XML without a license when no publisher source was supplied', async () => {
+      medrxivRevisions = [{ ...numberedRevisions[0]!, jatsxmlUrl: '' }];
+      search(found);
+      http.route({ match: PMC_XML, respond: () => new Response(pmcArticle.replace(license, '')) });
+      const reply = await call();
+      expect(reply.structuredContent).toMatchObject({
+        provider: 'europepmc',
+        sourceUrl: PMC_XML,
+        contentFormat: 'jats-markdown',
+      });
+      expect(reply.structuredContent).not.toHaveProperty('license');
+      expect(reply.content).toContainEqual(
+        expect.objectContaining({ text: expect.stringContaining('europepmc') }),
+      );
+      expect(http.calls).toHaveLength(3);
+    });
+
+    it('retries an incomplete search and then an XML outage without repeating the publisher calls', async () => {
+      let searches = 0;
+      let downloads = 0;
+      search(() => (++searches === 1 ? Response.json({ version: '6.9' }) : found()));
+      http.route({
+        match: PMC_XML,
+        respond: () =>
+          ++downloads === 1 ? new Response(null, { status: 503 }) : new Response(pmcArticle),
+      });
+      const result = await call();
+      expect(result.structuredContent).toMatchObject({ provider: 'europepmc', license });
+      expect(http.calls).toHaveLength(6);
+    });
+
+    it.each(['publisher', 'Europe PMC'])(
+      'stops reading oversized %s XML at the shared byte limit',
+      async (origin) => {
+        const chunk = new Uint8Array(1024 * 1024);
+        const cancel = vi.fn();
+        let chunks = 0;
+        const oversized = () =>
+          new Response(
+            new ReadableStream({
+              pull(controller) {
+                if (++chunks > 35) controller.close();
+                else controller.enqueue(chunk);
+              },
+              cancel,
+            }),
+          );
+        if (origin === 'publisher') {
+          http.reset();
+          http.route({ match: HTML_URL, respond: () => new Response(null, { status: 403 }) });
+          http.route({ match: JATS_URL, respond: oversized });
+          search();
+        } else {
+          search(found);
+          http.route({ match: PMC_XML, respond: oversized });
+        }
+        const result = await call();
+        expect(cancel).toHaveBeenCalledOnce();
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            data: { reason: 'fulltext_unavailable', sourceUrl: HTML_URL, jatsSourceUrl: JATS_URL },
+          },
+        });
+        if (origin === 'publisher')
+          expect(result.structuredContent).not.toHaveProperty('error.data.jatsStatus');
+      },
+    );
+
+    it.each(['search', 'xml'])('preserves caller cancellation in %s', async (stage) => {
+      const caller = new AbortController();
+      const cancellation = new DOMException('Request cancelled', 'AbortError');
+      const cancel = () => {
+        caller.abort(cancellation);
+        caller.signal.throwIfAborted();
+        return new Response(null);
+      };
+      search(stage === 'search' ? cancel : found);
+      http.route({ match: PMC_XML, respond: cancel });
+      await expect(
+        getBiorxivFullTextService().fetchFullText(
+          'medrxiv',
+          DOI,
+          '1',
+          startCallDeadline(),
+          createMockContext({ signal: caller.signal }),
+          JATS_URL,
+        ),
+      ).rejects.toBe(cancellation);
+    });
+
+    it.each([403, 404, 422])('identifies search HTTP %i without retrying', async (status) => {
+      search(() => new Response(null, { status }));
+      const reply = await call();
+      const detail = expect.stringContaining(`Europe PMC search returned HTTP ${status}`);
+      expect(reply.structuredContent).toMatchObject({
+        error: {
+          message: detail,
+          data: {
+            reason: 'fulltext_unavailable',
+            sourceUrl: HTML_URL,
+            jatsSourceUrl: JATS_URL,
+            jatsStatus: 404,
+            recovery: { hint: expect.stringContaining('biorxiv_get_preprint') },
+          },
+        },
+      });
+      expect(reply.content).toContainEqual(expect.objectContaining({ text: detail }));
+      expect(http.calls).toHaveLength(3);
+    });
+
+    it.each([
+      { resultList: {} },
+      { hitCount: 1, resultList: { result: [] } },
+      { hitCount: 1, resultList: { result: [{ doi: DOI }] } },
+      { hitCount: 0, resultList: { result: [hit] } },
+    ])('keeps an incomplete DOI lookup retryable for %o', async (body) => {
+      vi.useFakeTimers();
+      try {
+        search(() => Response.json(body));
+        const pending = call();
+        await vi.runAllTimersAsync();
+        const reply = await pending;
+        expect(reply.structuredContent).toMatchObject({
+          error: {
+            data: {
+              reason: 'upstream_unavailable',
+              retryable: true,
+              sourceUrl: HTML_URL,
+              jatsSourceUrl: JATS_URL,
+              jatsStatus: 404,
+              recovery: { hint: expect.stringContaining('Europe PMC') },
+            },
+          },
+        });
+        expect(reply.content).toContainEqual(
+          expect.objectContaining({ text: expect.stringContaining('Europe PMC') }),
+        );
+        expect(http.calls).toHaveLength(6);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it.each([
+      ['search', 429],
+      ['search', 408],
+      ['xml', 408],
+      ['xml', 429],
+      ['xml', 503],
+      ['search', 502],
+    ] as const)('names Europe PMC for %s HTTP %i', async (stage, status) => {
+      const failed = () => new Response(null, { status, headers: { 'retry-after': '240' } });
+      search(stage === 'search' ? failed : found);
+      http.route({ match: PMC_XML, respond: failed });
+      const reply = await call();
+      expect(reply.structuredContent).toMatchObject({
+        error: {
+          data: {
+            reason: status === 429 ? 'rate_limited' : 'upstream_unavailable',
+            retryable: true,
+            jatsStatus: 404,
+            recovery: { hint: expect.stringContaining('Europe PMC') },
+          },
+        },
+      });
+      if (status === 429)
+        expect(reply.structuredContent).toHaveProperty('error.data.retryAfter', 240);
+      expect(reply.content).toContainEqual(
+        expect.objectContaining({ text: expect.stringContaining('Europe PMC') }),
+      );
+    });
   });
 
   it('does not fetch JATS for another HTML failure status', async () => {
@@ -334,6 +731,7 @@ describe('biorxiv_get_fulltext wordCount', { timeout: 30_000 }, () => {
   });
 
   it('rejects a foreign origin supplied directly by the details record', async () => {
+    search();
     http.route({ match: HTML_URL, respond: () => new Response(null, { status: 403 }) });
     const reply = await getBiorxivFullTextService().fetchFullText(
       'medrxiv',
@@ -344,7 +742,7 @@ describe('biorxiv_get_fulltext wordCount', { timeout: 30_000 }, () => {
       'https://example.org/unrelated.xml',
     );
     expect(reply).toMatchObject({ kind: 'unavailable', reason: 'blocked' });
-    expect(http.calls).toHaveLength(1);
+    expect(http.calls).toHaveLength(2);
   });
 
   it('rethrows caller cancellation when a JATS exchange is under way', async () => {
@@ -397,6 +795,61 @@ describe('biorxiv_get_fulltext wordCount', { timeout: 30_000 }, () => {
       },
     });
     expect(http.calls).toHaveLength(2);
+  });
+
+  it('keeps exhausted publisher HTTP 408 retryable and stops before Europe PMC', async () => {
+    vi.useFakeTimers();
+    try {
+      http.route({ match: HTML_URL, respond: () => new Response(null, { status: 403 }) });
+      http.route({ match: JATS_URL, respond: () => new Response(null, { status: 408 }) });
+      search();
+      const pending = runToolContract(biorxivGetFulltextTool, { doi: DOI, version: 1 });
+      await vi.runAllTimersAsync();
+      const reply = await pending;
+      expect(reply.structuredContent).toMatchObject({
+        error: {
+          data: {
+            reason: 'upstream_unavailable',
+            retryable: true,
+            sourceUrl: HTML_URL,
+            jatsSourceUrl: JATS_URL,
+            jatsStatus: 408,
+            recovery: { hint: expect.stringContaining('JATS XML source') },
+          },
+        },
+      });
+      expect(reply.content).toContainEqual(
+        expect.objectContaining({
+          text: expect.stringContaining('JATS XML source returned HTTP 408'),
+        }),
+      );
+      expect(http.calls).toHaveLength(5);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('serves publisher XML after an intermittent HTTP 408', async () => {
+    vi.useFakeTimers();
+    try {
+      http.route({ match: HTML_URL, respond: () => new Response(null, { status: 403 }) });
+      let attempt = 0;
+      http.route({
+        match: JATS_URL,
+        respond: () =>
+          ++attempt === 1 ? new Response(null, { status: 408 }) : new Response(JATS_ARTICLE),
+      });
+      const pending = runToolContract(biorxivGetFulltextTool, { doi: DOI, version: 1 });
+      await vi.runAllTimersAsync();
+      const reply = await pending;
+      expect(reply.structuredContent).toMatchObject({ sourceUrl: JATS_URL });
+      expect(reply.content).toContainEqual(
+        expect.objectContaining({ text: expect.stringContaining(JATS_URL) }),
+      );
+      expect(http.calls).toHaveLength(3);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('attributes a transient XML outage to the XML source on both surfaces', async () => {

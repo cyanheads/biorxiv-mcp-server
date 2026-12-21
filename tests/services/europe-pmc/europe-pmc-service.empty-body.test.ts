@@ -156,6 +156,58 @@ describe('EuropePmcService — empty-body responses', () => {
 
   // ── Characterization: shapes the fix must leave alone ─────────────────────
 
+  it.each([
+    { resultList: {} },
+    { hitCount: 1, resultList: { result: [] } },
+    { hitCount: 0, resultList: { result: [{ doi: '10.1101/123456' }] } },
+    { resultList: { result: [null] } },
+    { resultList: { result: [{ doi: 123 }] } },
+  ])('retries incomplete first pages and abstract batches for %o', async (body) => {
+    answerWith(body, ZERO_HIT_BODY, body, ZERO_HIT_BODY);
+    const result = await settle(
+      service.search({ query: 'CRISPR' }, startCallDeadline(), createMockContext()),
+    );
+    expect(result).toEqual({
+      status: 'fulfilled',
+      value: { hitCount: 0, results: [], rowCount: 0 },
+    });
+    expect(http.calls).toHaveLength(2);
+    const abstracts = await settle(
+      service.getAbstracts(['10.1101/123456'], startCallDeadline(), createMockContext()),
+    );
+    expect(abstracts).toEqual({ status: 'fulfilled', value: new Map() });
+    expect(http.calls).toHaveLength(4);
+  });
+
+  it('does not blame a cursor when the first-page probe is incomplete', async () => {
+    answerPages([status(503)], [ok({ resultList: {} })]);
+    const result = await settle(
+      service.search(
+        { query: 'CRISPR', cursorMark: 'last' },
+        startCallDeadline(),
+        createMockContext(),
+      ),
+    );
+    expect(result).toMatchObject({ status: 'rejected', reason: { data: { status: 503 } } });
+    expect(sentPages()).toEqual(['last', 'last', 'last', 'last', '*']);
+  });
+
+  it('accepts an empty continuation after a positive total', async () => {
+    answerWith({ ...ZERO_HIT_BODY, hitCount: 4 });
+    const result = await settle(
+      service.search(
+        { query: 'CRISPR', cursorMark: 'last' },
+        startCallDeadline(),
+        createMockContext(),
+      ),
+    );
+    expect(result).toEqual({
+      status: 'fulfilled',
+      value: { hitCount: 4, results: [], rowCount: 0 },
+    });
+    expect(sentPages()).toEqual(['last']);
+  });
+
   it('returns a genuine zero-hit page after one request', async () => {
     answerWith(ZERO_HIT_BODY);
     const result = await settle(

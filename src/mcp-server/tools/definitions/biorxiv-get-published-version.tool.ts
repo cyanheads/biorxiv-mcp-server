@@ -142,18 +142,25 @@ export const biorxivGetPublishedVersionTool = tool('biorxiv_get_published_versio
         'Correct the DOI format — a preprint DOI is 10.1101/ or 10.64898/ followed by the manuscript ID, and a journal DOI is 10., the publisher registrant code, a slash, and the article ID (10.1016/j.cell.2020.01.001).',
     },
     {
+      reason: 'early_doi_unresolved',
+      code: JsonRpcErrorCode.ValidationError,
+      retryable: false,
+      when: 'A dated publisher URL does not identify a unique DOI and revision.',
+      recovery: EARLY_DOI_RECOVERY,
+    },
+    {
       reason: 'upstream_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
       retryable: true,
-      when: 'No published record was established and at least one crosswalk or preprint lookup failed against api.biorxiv.org.',
+      when: 'No published record was established and at least one dated URL, crosswalk or preprint lookup failed.',
       recovery:
-        'Retry the request after a short delay — a published version may well exist; api.biorxiv.org did not answer.',
+        'Retry the request after a short delay. The lookup on api.biorxiv.org could not establish whether a published version exists.',
     },
     {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
       retryable: true,
-      when: 'No published record was established and at least one crosswalk or preprint lookup was rejected with HTTP 429 by api.biorxiv.org.',
+      when: 'No published record was established and at least one dated URL, crosswalk or preprint lookup returned HTTP 429.',
       recovery:
         'Wait the retryAfter seconds when present, otherwise a minute or two, before retrying — every preprint metadata tool queries the same origin, so none of them will answer sooner.',
     },
@@ -199,6 +206,12 @@ export const biorxivGetPublishedVersionTool = tool('biorxiv_get_published_versio
             recovery: { hint: EARLY_DOI_RECOVERY },
           },
           { cause: err },
+        );
+      }
+      if (resolved.kind === 'unresolved') {
+        throw ctx.fail(
+          'early_doi_unresolved',
+          'The dated URL does not identify a unique DOI and revision.',
         );
       }
       if (resolved.kind === 'not_found') {

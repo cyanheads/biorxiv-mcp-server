@@ -2,7 +2,8 @@
  * @fileoverview BiorxivFullTextService — fetches a preprint's rendered full-text
  * HTML page from the bioRxiv/medRxiv website (`www.{server}.org/content/{doi}v{N}.full`)
  * and extracts readable Markdown via the framework HTML extractor. A refused
- * page falls back to the selected revision's publisher-advertised JATS XML.
+ * page falls back to the selected revision's publisher-advertised JATS XML,
+ * then to a revision verified from Europe PMC.
  * The HTML page is
  * reshaped first (`prepareArticlePage`) so the extractor keeps inline citation
  * labels, reference text, and every article block, renders each figure and
@@ -35,12 +36,13 @@ import { McpError } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { defaultIsTransient, fetchWithTimeout, htmlExtractor } from '@cyanheads/mcp-ts-core/utils';
 import { parseHTML } from 'linkedom';
-import { toMarkdown } from 'scholarly-parse';
-import { parseJats } from 'scholarly-parse/jats';
 import { getServerConfig } from '@/config/server-config.js';
+import { extractJats, readArticleXml } from '@/services/article-xml.js';
 import type { BiorxivServer } from '@/services/biorxiv/types.js';
+import { getEuropePmcService } from '@/services/europe-pmc/europe-pmc-service.js';
 import {
   type CallDeadline,
+  findRateLimit,
   parseRetryAfterSeconds,
   remainingBudgetMs,
   retryWithinBudget,
@@ -75,7 +77,6 @@ const DETERMINISTIC_UNAVAILABLE_STATUSES = new Set([401, 403, 404, 410, 451]);
 const EXPECTED_STATUSES = [...DETERMINISTIC_UNAVAILABLE_STATUSES, 429];
 const XML_REDIRECT_STATUSES = [301, 302, 303, 307, 308];
 const XML_MAX_REDIRECTS = 5;
-const XML_MAX_BYTES = 32 * 1024 * 1024;
 
 /**
  * Lifetime of a cached extraction. A published version's rendered page is
@@ -550,6 +551,8 @@ export type FullTextFetchResult =
       kind: 'article';
       markdown: string;
       contentFormat: 'html-markdown' | 'jats-markdown';
+      provider?: 'europepmc';
+      license?: string;
       title?: string;
       sourceUrl: string;
       /** Tables the page names without cells, in page order; absent when none. */
@@ -557,7 +560,7 @@ export type FullTextFetchResult =
     }
   | {
       kind: 'unavailable';
-      reason: 'blocked' | 'empty' | 'rate_limited';
+      reason: 'blocked' | 'empty' | 'rate_limited' | 'upstream_unavailable';
       detail: string;
       /**
        * Wait in whole seconds parsed from the origin's `Retry-After`, on
@@ -566,7 +569,9 @@ export type FullTextFetchResult =
        * in prose — an HTTP-date read as seconds renders nonsense.
        */
       retryAfter?: number;
-      representation?: 'jats';
+      representation?: 'jats' | 'europepmc';
+      jatsSourceUrl?: string;
+      jatsStatus?: number;
       sourceUrl: string;
     };
 
@@ -624,34 +629,7 @@ function articleXmlUrl(value: string | undefined, base: URL, publisher: string):
   return undefined;
 }
 
-/** Enforce the JATS parser's input budget before buffering its response. */
-async function readArticleXml(response: Response): Promise<Uint8Array | undefined> {
-  if (!response.body) return undefined;
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > XML_MAX_BYTES) {
-        await reader.cancel();
-        return undefined;
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const data = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) {
-    data.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return data;
-}
+type Unavailable = Extract<FullTextFetchResult, { kind: 'unavailable' }>;
 
 export class BiorxivFullTextService {
   private readonly webBaseUrls: Record<BiorxivServer, string>;
@@ -674,9 +652,8 @@ export class BiorxivFullTextService {
    * Resolves to `{ kind: 'article', markdown, ... }` on success, or
    * `{ kind: 'unavailable', reason }` when the page is blocked (Cloudflare 403 /
    * challenge), rate-limited (429), missing, or yields no extractable text
-   * (PDF-only preprints). Transient failures (5xx, timeout, network) bubble
-   * unchanged after retry — `ServiceUnavailable`, or a `Timeout` once `deadline`
-   * runs out — for the caller to classify.
+   * (PDF-only preprints). Publisher outages bubble after retry. A Europe PMC
+   * outage carries the publisher diagnostics alongside its retryable reason.
    *
    * A successful extraction is served from the tenant-scoped `ctx.state` cache on
    * subsequent calls for the same server/DOI/version, so offset paging does not
@@ -710,14 +687,29 @@ export class BiorxivFullTextService {
       const publisher = `https://www.${server}.org`;
       const xml = articleXmlUrl(jatsxmlUrl, new URL(sourceUrl), publisher);
       const fallback = xml && (await this.fetchJats(xml, publisher, doi, deadline, ctx));
-      result = fallback ?? {
-        kind: 'unavailable',
-        reason: 'blocked',
-        detail: xml
-          ? `${result.detail} The revision's JATS source did not yield a readable body.`
-          : result.detail,
-        sourceUrl,
-      };
+      if (fallback && fallback.kind !== 'miss') {
+        result = fallback;
+      } else {
+        const status = fallback?.status;
+        const jatsSourceUrl = xml && `${xml.origin}${xml.pathname}`;
+        const xmlDetail = status
+          ? `The revision's JATS XML source returned HTTP ${status}.`
+          : "The revision's JATS source did not yield a readable body.";
+        const miss: Unavailable = {
+          kind: 'unavailable',
+          reason: 'blocked',
+          sourceUrl,
+          detail: jatsSourceUrl
+            ? `${result.detail} ${xmlDetail} HTML: ${sourceUrl} JATS: ${jatsSourceUrl}`
+            : result.detail,
+          ...(jatsSourceUrl && { jatsSourceUrl }),
+          ...(status && { jatsStatus: status }),
+        };
+        result =
+          status === 408
+            ? { ...miss, reason: 'upstream_unavailable', representation: 'jats' }
+            : await this.fetchEuropePmc(doi, version, deadline, ctx, miss);
+      }
     }
     ctx.signal.throwIfAborted();
     if (cacheKey && result.kind === 'article') {
@@ -727,16 +719,63 @@ export class BiorxivFullTextService {
     return result;
   }
 
+  private async fetchEuropePmc(
+    doi: string,
+    version: string,
+    deadline: CallDeadline,
+    ctx: Context,
+    miss: Unavailable,
+  ): Promise<FullTextFetchResult> {
+    ctx.signal.throwIfAborted();
+    try {
+      const copy = await getEuropePmcService().fullText(doi, deadline, ctx);
+      if (!copy) return miss;
+      if ('searchStatus' in copy) {
+        return {
+          ...miss,
+          detail: `${miss.detail} Europe PMC search returned HTTP ${copy.searchStatus}. Whether a copy is available is unknown.`,
+        };
+      }
+      const result = extractJats(copy.data, copy.sourceUrl, doi, version);
+      if (result?.kind === 'different')
+        return {
+          ...miss,
+          detail: `${miss.detail} Europe PMC has v${result.version}, not the requested v${version}.`,
+        };
+      return result ?? miss;
+    } catch (error) {
+      ctx.signal.throwIfAborted();
+      const limit = findRateLimit([error]);
+      if (limit)
+        return {
+          ...miss,
+          ...limit,
+          reason: 'rate_limited',
+          representation: 'europepmc',
+          detail: `${miss.detail} Europe PMC is rate-limiting this host (HTTP 429).`,
+        };
+      if (error instanceof McpError && defaultIsTransient(error)) {
+        return {
+          ...miss,
+          reason: 'upstream_unavailable',
+          representation: 'europepmc',
+          detail: `${miss.detail} The Europe PMC full-text lookup failed.`,
+        };
+      }
+      throw error;
+    }
+  }
+
   private async fetchJats(
     source: URL,
     publisher: string,
     doi: string,
     deadline: CallDeadline,
     ctx: Context,
-  ): Promise<FullTextFetchResult | undefined> {
-    const sourceUrl = source.href;
+  ): Promise<FullTextFetchResult | { kind: 'miss'; status?: number } | undefined> {
+    const sourceUrl = `${source.origin}${source.pathname}`;
     try {
-      const document = await retryWithinBudget(
+      const data = await retryWithinBudget(
         async ({ signal }) => {
           let current = source;
           for (let hop = 0; hop <= XML_MAX_REDIRECTS; hop++) {
@@ -769,13 +808,7 @@ export class BiorxivFullTextService {
               current = next;
               continue;
             }
-            const data = await readArticleXml(response);
-            if (!data) return;
-            const parsed = parseJats(data, { maxInputBytes: XML_MAX_BYTES });
-            if (!parsed.ok || parsed.document.body.length === 0) return;
-            const advertisedDoi = parsed.document.metadata.identifiers?.doi;
-            if (advertisedDoi && advertisedDoi !== doi.toLowerCase()) return;
-            return parsed.document;
+            return await readArticleXml(response);
           }
           return;
         },
@@ -787,21 +820,14 @@ export class BiorxivFullTextService {
           deadline,
         },
       );
-      if (!document) return;
-      const markdown = toMarkdown(document, { metadata: false }).trim();
-      if (!markdown) return;
-      return {
-        kind: 'article',
-        markdown,
-        contentFormat: 'jats-markdown',
-        ...(document.metadata.title && { title: document.metadata.title }),
-        sourceUrl,
-      };
+      if (!data) return;
+      const article = extractJats(data, sourceUrl, doi);
+      return article?.kind === 'article' ? article : undefined;
     } catch (error) {
       ctx.signal.throwIfAborted();
       const status = httpFailure(error)?.status;
       if (status === 429) return rateLimitedPage(error, sourceUrl, ctx, 'jats');
-      if (status !== undefined && status >= 400 && status < 500) return;
+      if (status !== undefined && status >= 400 && status < 500) return { kind: 'miss', status };
       if (error instanceof McpError && defaultIsTransient(error)) {
         throw new McpError(
           error.code,

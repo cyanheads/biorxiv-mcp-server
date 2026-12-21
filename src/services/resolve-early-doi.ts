@@ -5,7 +5,8 @@
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
-import { rateLimited, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
+import { McpError, rateLimited, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
+import { fetchWithTimeout } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 import type { BiorxivApiService } from './biorxiv/biorxiv-service.js';
 import type { BiorxivServer, PreprintRevision } from './biorxiv/types.js';
@@ -14,9 +15,9 @@ import {
   type CallDeadline,
   type EarlyArticleDoi,
   findRateLimit,
-  ladderBudgetMs,
   normalizeDoi,
   parseRetryAfterSeconds,
+  retryWithinBudget,
   SERVER_VERSION,
 } from './shared.js';
 
@@ -24,19 +25,44 @@ export const EARLY_DOI_RECOVERY =
   'Paste the publisher article URL that includes the DOI and revision, or find the DOI by title with biorxiv_search_preprints.';
 
 type EarlyDoiResolution =
+  | { kind: 'unresolved' }
   | { kind: 'not_found'; hint: string }
   | { kind: 'resolved'; doi: string; version: string; revisions?: PreprintRevision[] };
+
+const REDIRECTS = [301, 302, 303, 307, 308];
+const HEAD_STATUSES = [...REDIRECTS, 403, 404, 405, 429];
 
 /** A HEAD probe reads only a canonical redirect or PDF presence from the configured publisher. */
 async function head(url: string, deadline: CallDeadline, ctx: Context, userAgent: string) {
   ctx.signal.throwIfAborted();
-  const timeoutMs = Math.min(10_000, ladderBudgetMs(deadline, 'Early article lookup'));
-  const response = await fetch(url, {
-    method: 'HEAD',
-    redirect: 'manual',
-    signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(timeoutMs)]),
-    headers: { 'User-Agent': userAgent },
-  });
+  const response = await retryWithinBudget(
+    async ({ signal, remainingMs }) => {
+      try {
+        return await fetchWithTimeout(url, Math.min(10_000, remainingMs), ctx, {
+          method: 'HEAD',
+          redirect: 'manual',
+          signal,
+          headers: { 'User-Agent': userAgent },
+          expectedStatuses: HEAD_STATUSES,
+          errorHeaders: ['location', 'retry-after'],
+        });
+      } catch (err) {
+        ctx.signal.throwIfAborted();
+        // Even expected statuses throw. Read manual redirects locally and surface 429 without retrying.
+        const data = err instanceof McpError ? err.data : undefined;
+        if (typeof data?.status !== 'number' || !HEAD_STATUSES.includes(data.status)) throw err;
+        const headers = new Headers(data.headers as Record<string, string> | undefined);
+        return { status: data.status, ok: false, headers };
+      }
+    },
+    {
+      operation: 'Early article lookup',
+      context: ctx,
+      baseDelayMs: 500,
+      signal: ctx.signal,
+      deadline,
+    },
+  );
   ctx.signal.throwIfAborted();
   if (response.status === 429) {
     const retryAfter = parseRetryAfterSeconds(response.headers.get('retry-after'));
@@ -78,7 +104,7 @@ export async function resolveEarlyDoi(
     );
   const compatible = (version: string) => early.version === undefined || early.version === version;
 
-  if ([301, 302, 303, 307, 308].includes(article.status)) {
+  if (REDIRECTS.includes(article.status)) {
     const location = article.headers.get('location');
     if (location) {
       const target = URL.parse(location, url);
@@ -111,10 +137,6 @@ export async function resolveEarlyDoi(
         ? { kind: 'resolved', doi: canonical.doi, version: canonical.version }
         : miss;
     }
-  } else if (!article.ok && ![403, 404, 405].includes(article.status)) {
-    throw serviceUnavailable(
-      `The publisher did not answer the early article lookup (HTTP ${article.status}).`,
-    );
   }
 
   const pdf = await head(`${url}.full.pdf`, deadline, ctx, userAgent);
@@ -123,7 +145,7 @@ export async function resolveEarlyDoi(
     !pdf.ok ||
     pdf.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase() !== 'application/pdf'
   ) {
-    throw unresolved();
+    return { kind: 'unresolved' };
   }
 
   // Positive PDF presence establishes the exact dated path. Only a single
@@ -152,14 +174,14 @@ export async function resolveEarlyDoi(
     answer.status === 'fulfilled' && answer.value.revisions.length > 0 ? [answer.value] : [],
   );
   const [match, anotherMatch] = matches;
-  if (!match || anotherMatch) throw unresolved();
+  if (!match || anotherMatch) return { kind: 'unresolved' };
   const version = match.revisions[0]?.version;
   if (
     !version ||
     !/^[1-9]\d*$/.test(version) ||
     match.revisions.some((row) => row.doi !== match.doi || row.version !== version)
   )
-    throw unresolved();
+    return { kind: 'unresolved' };
   return compatible(version)
     ? { kind: 'resolved', doi: match.doi, version, revisions: match.revisions }
     : miss;

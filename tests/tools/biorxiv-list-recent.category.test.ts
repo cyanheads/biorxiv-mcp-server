@@ -35,8 +35,7 @@ type Server = 'biorxiv' | 'medrxiv';
  * `status` answers with that HTTP status instead of a listing.
  */
 type Leg =
-  | { category: string; records?: number; total?: number; newPapers?: string }
-  | { status: number };
+  { category: string; records?: number; total?: number; newPapers?: string } | { status: number };
 
 const http = createFetchMock();
 

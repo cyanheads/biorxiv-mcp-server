@@ -175,9 +175,15 @@ export const biorxivGetPreprintTool = tool('biorxiv_get_preprint', {
               ),
             error: z.string().describe('Error description.'),
             reason: z
-              .enum(['not_found', 'invalid_doi_format', 'upstream_unavailable', 'rate_limited'])
+              .enum([
+                'not_found',
+                'invalid_doi_format',
+                'early_doi_unresolved',
+                'upstream_unavailable',
+                'rate_limited',
+              ])
               .describe(
-                'Why this DOI failed: not_found (every attempted server answered with an empty collection), invalid_doi_format (the DOI does not match 10.NNNN/…), upstream_unavailable (a server never answered, so absence could not be established), or rate_limited (api.biorxiv.org returned HTTP 429 — the same as upstream_unavailable except that the origin named a wait).',
+                'not_found means a confirmed miss in scope. For a bare DOI, every attempted server answered with an empty collection. invalid_doi_format means malformed input. early_doi_unresolved means the dated URL did not establish one DOI and revision. upstream_unavailable means a failed lookup prevented confirming absence. rate_limited means the publisher or API returned HTTP 429.',
               ),
             retryable: z
               .boolean()
@@ -188,7 +194,7 @@ export const biorxivGetPreprintTool = tool('biorxiv_get_preprint', {
               .number()
               .optional()
               .describe(
-                'Seconds api.biorxiv.org asked the caller to wait before the next request. Present only on a rate_limited entry whose response carried a usable Retry-After header.',
+                'Seconds the origin asked the caller to wait before the next request. Present only on a rate_limited entry whose response carried a usable Retry-After header.',
               ),
           })
           .describe('A DOI that failed to resolve.'),
@@ -234,10 +240,17 @@ export const biorxivGetPreprintTool = tool('biorxiv_get_preprint', {
         'Correct the DOI format — bioRxiv DOIs start with 10.1101/ or 10.64898/ followed by the manuscript ID.',
     },
     {
+      reason: 'early_doi_unresolved',
+      code: JsonRpcErrorCode.ValidationError,
+      retryable: false,
+      when: 'A dated publisher URL does not identify a unique DOI and revision.',
+      recovery: EARLY_DOI_RECOVERY,
+    },
+    {
       reason: 'upstream_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
       retryable: true,
-      when: 'No DOI resolved, none was left in unprocessed, and at least one lookup failed against api.biorxiv.org, so absence could not be established for any requested DOI.',
+      when: 'No DOI resolved, none was left in unprocessed, and a failed publisher or API lookup prevented confirming absence.',
       recovery:
         'Retry the request after a short delay — the DOIs may well exist; api.biorxiv.org did not answer.',
     },
@@ -245,7 +258,7 @@ export const biorxivGetPreprintTool = tool('biorxiv_get_preprint', {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
       retryable: true,
-      when: 'No DOI resolved, none was left in unprocessed, and at least one lookup was rejected with HTTP 429 by api.biorxiv.org.',
+      when: 'No DOI resolved, none was left in unprocessed, and at least one publisher or API lookup returned HTTP 429.',
       recovery:
         'Wait the retryAfter seconds when present, otherwise a minute or two, before retrying — every preprint metadata tool queries the same origin, so none of them will answer sooner.',
     },
@@ -262,6 +275,7 @@ export const biorxivGetPreprintTool = tool('biorxiv_get_preprint', {
 
     type PreprintResult = { doi: string; revisions: PreprintRevision[] };
     type FailureReason =
+      | 'early_doi_unresolved'
       | 'not_found'
       | 'invalid_doi_format'
       | 'upstream_unavailable'
@@ -309,6 +323,14 @@ export const biorxivGetPreprintTool = tool('biorxiv_get_preprint', {
             reason: limit ? 'rate_limited' : 'upstream_unavailable',
             retryable: true,
             ...(limit?.retryAfter === undefined ? {} : { retryAfter: limit.retryAfter }),
+          };
+        }
+        if (resolved.kind === 'unresolved') {
+          return {
+            doi: raw,
+            error: EARLY_DOI_RECOVERY,
+            reason: 'early_doi_unresolved',
+            retryable: false,
           };
         }
         if (resolved.kind === 'not_found') {
@@ -441,29 +463,37 @@ export const biorxivGetPreprintTool = tool('biorxiv_get_preprint', {
       // but only one says when, and retrying sooner than the origin asked would
       // land back inside the same limit.
       const rateLimit = findRateLimit(rejectionErrors);
+      const retryable = failed.filter((f) => f.retryable);
+      const unresolved = failed.flatMap((f) =>
+        f.reason === 'early_doi_unresolved' ? [f.doi] : [],
+      );
+      const ambiguity = unresolved.length
+        ? `No unique DOI and revision for ${unresolved.join(', ')}.`
+        : '';
+      const failureMessage = () =>
+        `No DOI could be resolved — ${retryable.map((f) => `${f.doi}: ${f.error}`).join('; ')}${ambiguity ? ` ${ambiguity} ${EARLY_DOI_RECOVERY}` : ''}`;
       if (rateLimit) {
-        const limited = failed.filter(
-          (f) => f.reason === 'rate_limited' || f.reason === 'upstream_unavailable',
-        );
         const wait = describeWait(rateLimit.retryAfter);
-        throw ctx.fail(
-          'rate_limited',
-          `No DOI could be resolved — ${limited.map((f) => `${f.doi}: ${f.error}`).join('; ')}`,
-          {
-            ...(rateLimit.retryAfter !== undefined && { retryAfter: rateLimit.retryAfter }),
-            recovery: {
-              hint: earlyLookupRateLimited
-                ? `Wait ${wait} before retrying the early URL lookup.`
-                : `Wait ${wait} before retrying — api.biorxiv.org is rate-limiting this host, and every preprint metadata tool queries the same origin.`,
-            },
+        throw ctx.fail('rate_limited', failureMessage(), {
+          ...(rateLimit.retryAfter !== undefined && { retryAfter: rateLimit.retryAfter }),
+          recovery: {
+            hint: earlyLookupRateLimited
+              ? `Wait ${wait} before retrying the early URL lookup.`
+              : `Wait ${wait} before retrying — api.biorxiv.org is rate-limiting this host, and every preprint metadata tool queries the same origin.`,
           },
-        );
+        });
       }
-      const unavailable = failed.filter((f) => f.reason === 'upstream_unavailable');
-      if (unavailable.length > 0) {
+      if (retryable.length > 0) {
         throw ctx.fail(
           'upstream_unavailable',
-          `No DOI could be resolved — ${unavailable.map((f) => `${f.doi}: ${f.error}`).join('; ')}`,
+          failureMessage(),
+          hasEarlyReference
+            ? {
+                recovery: {
+                  hint: 'Retry the failed lookups after a short delay. The failed requests could not establish whether the preprints exist.',
+                },
+              }
+            : undefined,
         );
       }
       // The error replaces failed[], so an invalid entry beside the absent DOIs
@@ -472,6 +502,12 @@ export const biorxivGetPreprintTool = tool('biorxiv_get_preprint', {
         failed.flatMap((f) => (f.reason === reason ? [f.doi] : []));
       const invalid = dois('invalid_doi_format');
       const missing = dois('not_found');
+      if (unresolved.length > 0) {
+        throw ctx.fail(
+          'early_doi_unresolved',
+          `${ambiguity}${missing.length ? ` No match for ${missing.join(', ')}.` : ''}${invalid.length ? ` Invalid DOI format: ${echoEntries(invalid)}.` : ''}`,
+        );
+      }
       const advice = Map.groupBy(
         missing,
         (doi) =>

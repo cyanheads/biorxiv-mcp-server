@@ -6,21 +6,21 @@
  * else the latest; either way the details API is queried first (to confirm the
  * version exists and for clean not-found handling), then the HTML is fetched
  * and run through the framework extractor. On refusal, the tool reads the selected
- * revision's publisher-advertised JATS source when available. bioRxiv and medRxiv share the
+ * revision's publisher-advertised JATS source, then checks Europe PMC if needed. bioRxiv and medRxiv share the
  * 10.1101/ DOI prefix, so the default server="both" resolves the DOI against both
  * in parallel; the fan-out is narrower than biorxiv_get_published_version's — only
  * the resolution step fans out, it ends the moment the server holding the DOI
  * answers (the other lookup is cut short, so a stalled server never spends the
- * article page's budget), and the full-text fetch targets that one server. Long
+ * article page's budget), and the publisher fetch targets that one server. Long
  * articles are paged with offset/limit character chunking;
  * the tables the page carries no cells for (`omittedTables`) ride on every chunk.
  * Preprints without a readable representation return a typed `fulltext_unavailable` error
  * routing to biorxiv_get_preprint, while an origin rate limit (HTTP 429) routes to
  * a retryable `rate_limited` error carrying the origin's Retry-After wait.
  *
- * This tool touches two origins that can each rate-limit independently — the
- * article-page host during the full-text fetch, and api.biorxiv.org during
- * version resolution — and both raise the single `rate_limited` reason. A
+ * This tool touches three origins that can each rate-limit independently — the
+ * article-page host during the full-text fetch, Europe PMC during fallback, and api.biorxiv.org during
+ * version resolution — and all raise the single `rate_limited` reason. A
  * caller's move is the same either way (wait the stated interval, then retry),
  * so a second reason would only add a branch with no distinct action behind it;
  * what does differ is the fallback advice, since biorxiv_get_preprint shares the
@@ -78,7 +78,7 @@ function describeDuration(ms: number): string {
 export const biorxivGetFulltextTool = tool('biorxiv_get_fulltext', {
   title: 'Get Preprint Full Text',
   description:
-    'Retrieve a preprint\'s full text as Markdown. Confirms the requested or latest revision with the details API, then extracts the rendered HTML, including the abstract, sections, inline citation labels, and references when available. HTML section structure is approximate. If the page returns HTTP 403 or a recognized challenge, tries the publisher\'s JATS XML link for that revision. contentFormat and sourceUrl identify the extraction. omittedTables names caption-only HTML tables and links to their cells. JATS renders available cells and marks unreadable tables in the Markdown. With server="both" (the default), bioRxiv and medRxiv are checked in parallel for a bare DOI and the result names the answering server. Page long text with offset and limit. totalChars, remainingChars, and hasMore show what remains, and the extraction is cached per revision for one hour. PDF-only preprints and other articles without a readable body return fulltext_unavailable. Use biorxiv_get_preprint for the title, metadata, and current abstract. If a journal version exists, it may offer richer full text.',
+    'Retrieve a preprint\'s full text as Markdown. Confirms the requested or latest revision with the details API, then extracts the rendered HTML, including the abstract, sections, inline citation labels, and references when available. HTML section structure is approximate. If the page returns HTTP 403 or a recognized challenge, tries the publisher\'s JATS XML link for that revision, then Europe PMC if publisher XML is absent or unusable. Europe PMC must confirm both DOI and revision. contentFormat and sourceUrl identify the extraction. omittedTables names caption-only HTML tables and links to their cells. JATS renders available cells and marks unreadable tables in the Markdown. With server="both" (the default), bioRxiv and medRxiv are checked in parallel for a bare DOI and the result names the answering server. Page long text with offset and limit. totalChars, remainingChars, and hasMore show what remains, and the extraction is cached per revision for one hour. PDF-only preprints and other articles without a readable body return fulltext_unavailable. Use biorxiv_get_preprint for the title, metadata, and current abstract. If a journal version exists, it may offer richer full text.',
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   input: z.object({
@@ -99,7 +99,7 @@ export const biorxivGetFulltextTool = tool('biorxiv_get_fulltext', {
       .enum(['biorxiv', 'medrxiv', 'both'])
       .default('both')
       .describe(
-        'Server the preprint was posted on. "both" (default) checks bioRxiv and medRxiv in parallel to resolve the DOI — the full-text fetch itself only ever targets whichever server resolved, and the output server field names it.',
+        'Server the preprint was posted on. "both" (default) checks bioRxiv and medRxiv in parallel to resolve the DOI — the output server field names the publisher even when Europe PMC supplies the XML.',
       ),
     offset: z
       .number()
@@ -139,8 +139,16 @@ export const biorxivGetFulltextTool = tool('biorxiv_get_fulltext', {
     contentFormat: z
       .enum(['html-markdown', 'jats-markdown'])
       .describe(
-        'The extraction format: html-markdown from the rendered page or jats-markdown from the selected revision’s publisher XML.',
+        'The extraction format: html-markdown from the rendered page or jats-markdown from the selected revision’s publisher or Europe PMC XML.',
       ),
+    provider: z
+      .literal('europepmc')
+      .optional()
+      .describe('Present only when Europe PMC supplied the full text.'),
+    license: z
+      .string()
+      .optional()
+      .describe('License reference from the Europe PMC article XML, when present.'),
     wordCount: z
       .number()
       .describe(
@@ -149,7 +157,7 @@ export const biorxivGetFulltextTool = tool('biorxiv_get_fulltext', {
     sourceUrl: z
       .string()
       .describe(
-        'URL of the rendered HTML page or publisher-advertised JATS source used for extraction.',
+        'URL of the rendered HTML page, publisher XML or Europe PMC XML used for extraction.',
       ),
     offset: z
       .number()
@@ -235,10 +243,17 @@ export const biorxivGetFulltextTool = tool('biorxiv_get_fulltext', {
       recovery: 'Check the DOI, or find the correct one with biorxiv_search_preprints.',
     },
     {
+      reason: 'early_doi_unresolved',
+      code: JsonRpcErrorCode.ValidationError,
+      retryable: false,
+      when: 'A dated publisher URL does not identify a unique DOI and revision.',
+      recovery: EARLY_DOI_RECOVERY,
+    },
+    {
       reason: 'upstream_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
       retryable: true,
-      when: "No attempted server resolved the DOI and at least one lookup failed against api.biorxiv.org; the version lookup used most of the call's time budget, so the article page was never requested or had not answered when the budget ran out; or the article page or publisher JATS XML source failed.",
+      when: "The dated URL HEAD request failed, no attempted server resolved the DOI and at least one lookup failed against api.biorxiv.org; the version lookup used most of the call's time budget, so the article page was never requested or had not answered when the budget ran out; or the article page, publisher XML or Europe PMC lookup failed.",
       recovery:
         'Retry the request after a short delay — the preprint may well exist; api.biorxiv.org did not answer the version lookup.',
     },
@@ -246,14 +261,14 @@ export const biorxivGetFulltextTool = tool('biorxiv_get_fulltext', {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
       retryable: true,
-      when: 'A full-text request (HTML or JATS) or a version lookup on api.biorxiv.org returned HTTP 429 for this host.',
+      when: 'A dated URL, full-text or version lookup returned HTTP 429 for this host.',
       recovery:
         'Wait the retryAfter seconds when present, otherwise a minute or two, before calling again; the recovery hint names which origins are limiting and what still works meanwhile.',
     },
     {
       reason: 'fulltext_unavailable',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The preprint exists but the full-text source is blocked, missing, or yields no extractable body. A refused HTML page may have no readable publisher JATS source.',
+      when: 'The preprint exists but the full-text source is blocked, missing, or yields no extractable body. After an HTML refusal, neither publisher XML nor Europe PMC supplied a readable copy of the requested revision.',
       recovery:
         'Use biorxiv_get_preprint for the title, metadata, and current abstract. The abstract describes the latest revision.',
     },
@@ -315,6 +330,12 @@ export const biorxivGetFulltextTool = tool('biorxiv_get_fulltext', {
           { cause: err },
         );
       }
+      if (resolved.kind === 'unresolved') {
+        throw ctx.fail(
+          'early_doi_unresolved',
+          'The dated URL does not identify a unique DOI and revision.',
+        );
+      }
       if (resolved.kind === 'not_found') {
         throw ctx.fail('doi_not_found', `No matching preprint for ${input.doi}.`, {
           recovery: { hint: resolved.hint },
@@ -354,7 +375,7 @@ export const biorxivGetFulltextTool = tool('biorxiv_get_fulltext', {
     // Resolve the preprint and its versions via the JSON details API — this
     // confirms the requested version exists (or supplies the latest), and gives
     // clean not-found handling. Only this step fans out, and it ends the moment
-    // the server holding the DOI answers; the full-text fetch targets that server.
+    // the server holding the DOI answers; the publisher fetch targets that server.
     const service = getBiorxivApiService();
     const { hit, outcomes } = knownRevisions
       ? {
@@ -540,6 +561,25 @@ export const biorxivGetFulltextTool = tool('biorxiv_get_fulltext', {
     // A page served from the cache settles even after the caller has gone.
     ctx.signal.throwIfAborted();
     if (result.kind === 'unavailable') {
+      const evidence = {
+        doi,
+        server,
+        version,
+        sourceUrl: result.sourceUrl,
+        ...(result.jatsSourceUrl && { jatsSourceUrl: result.jatsSourceUrl }),
+        ...(result.jatsStatus && { jatsStatus: result.jatsStatus }),
+      };
+      if (result.reason === 'upstream_unavailable') {
+        throw ctx.fail('upstream_unavailable', result.detail, {
+          ...evidence,
+          recovery: {
+            hint:
+              result.representation === 'jats'
+                ? 'Retry after a short delay. The JATS XML source timed out. Use biorxiv_get_preprint for metadata and the current abstract meanwhile.'
+                : 'Retry after a short delay. Europe PMC could not complete the lookup. Use biorxiv_get_preprint for metadata and the current abstract meanwhile.',
+          },
+        });
+      }
       if (result.reason === 'rate_limited') {
         // Dynamic recovery — the origin's own wait is more actionable than the
         // contract's static hint. The block-page HTML never leaves the service.
@@ -557,26 +597,21 @@ export const biorxivGetFulltextTool = tool('biorxiv_get_fulltext', {
         );
         const retryAfter = waits.length > 0 ? Math.max(...waits) : undefined;
         const wait = describeWait(retryAfter);
-        const origin = result.representation === 'jats' ? 'JATS XML source' : 'full-text origin';
+        const origin =
+          result.representation === 'europepmc'
+            ? 'Europe PMC'
+            : `the ${server} ${result.representation === 'jats' ? 'JATS XML source' : 'full-text origin'}`;
         throw ctx.fail('rate_limited', result.detail, {
-          doi,
-          server,
-          version,
-          sourceUrl: result.sourceUrl,
+          ...evidence,
           ...(retryAfter !== undefined && { retryAfter }),
           recovery: {
             hint: metadataLimit
-              ? `Wait ${wait} before calling biorxiv_get_fulltext again — the ${server} ${origin} and api.biorxiv.org are both rate-limiting this host, so biorxiv_get_preprint will not answer sooner either.`
-              : `Wait ${wait} before calling biorxiv_get_fulltext again — the ${server} ${origin} is rate-limiting this host. api.biorxiv.org answered this call, so biorxiv_get_preprint still serves the title, metadata, and current abstract meanwhile.`,
+              ? `Wait ${wait} before calling biorxiv_get_fulltext again — ${origin} and api.biorxiv.org are both rate-limiting this host, so biorxiv_get_preprint will not answer sooner either.`
+              : `Wait ${wait} before calling biorxiv_get_fulltext again — ${origin} is rate-limiting this host. api.biorxiv.org answered this call, so biorxiv_get_preprint still serves the title, metadata, and current abstract meanwhile.`,
           },
         });
       }
-      throw ctx.fail('fulltext_unavailable', result.detail, {
-        doi,
-        server,
-        version,
-        sourceUrl: result.sourceUrl,
-      });
+      throw ctx.fail('fulltext_unavailable', result.detail, evidence);
     }
 
     // Both measure the one string this call pages over, so they cannot disagree
@@ -613,6 +648,8 @@ export const biorxivGetFulltextTool = tool('biorxiv_get_fulltext', {
       ...(result.title && { title: result.title }),
       content,
       contentFormat: result.contentFormat,
+      ...(result.provider && { provider: result.provider }),
+      ...(result.license && { license: result.license }),
       wordCount,
       sourceUrl: result.sourceUrl,
       offset: input.offset,
@@ -639,6 +676,8 @@ export const biorxivGetFulltextTool = tool('biorxiv_get_fulltext', {
     );
     lines.push(`**Full-article word count:** ${result.wordCount}`);
     lines.push(`**Source:** ${result.sourceUrl}`);
+    if (result.provider) lines.push(`**Provider:** ${result.provider}`);
+    if (result.license) lines.push(`**License:** ${escapeMarkdown(result.license)}`);
     lines.push(`**Format:** ${result.contentFormat}`);
     if (result.contentFormat === 'html-markdown') {
       lines.push(

@@ -16,6 +16,7 @@ import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { parseHTML } from 'linkedom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BiorxivFullTextService } from '@/services/biorxiv-fulltext/biorxiv-fulltext-service.js';
+import { initEuropePmcService } from '@/services/europe-pmc/europe-pmc-service.js';
 import { CALL_BUDGET_MS, type CallDeadline, startCallDeadline } from '@/services/shared.js';
 import { type FetchCall, hungOrigin, settle, slowOrigin } from '../../helpers/call-budget.js';
 import {
@@ -50,7 +51,8 @@ type RetryFn = (
  */
 const retry = vi.hoisted(() => ({ impl: undefined as RetryFn | undefined }));
 
-vi.mock('@cyanheads/mcp-ts-core/utils', () => ({
+vi.mock('@cyanheads/mcp-ts-core/utils', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@cyanheads/mcp-ts-core/utils')>()),
   fetchWithTimeout: (...args: unknown[]) => mockFetch(...args),
   withRetry: ((fn, options) =>
     retry.impl
@@ -140,6 +142,7 @@ describe('BiorxivFullTextService', () => {
 
   beforeEach(() => {
     service = new BiorxivFullTextService(MOCK_CONFIG, MOCK_STORAGE);
+    initEuropePmcService(MOCK_CONFIG, MOCK_STORAGE);
     mockFetch.mockReset();
     mockExtract.mockReset();
     retry.impl = undefined;
@@ -208,7 +211,9 @@ describe('BiorxivFullTextService', () => {
   });
 
   it('returns unavailable/blocked for a Cloudflare challenge page served with 200', async () => {
-    mockFetch.mockResolvedValue(makeHtmlResponse(BLOCK_PAGE_HTML));
+    mockFetch
+      .mockResolvedValueOnce(makeHtmlResponse(BLOCK_PAGE_HTML))
+      .mockResolvedValueOnce(Response.json({ resultList: { result: [] } }));
     const result = await service.fetchFullText(
       'medrxiv',
       '10.1101/2024.05.31.24308283',
@@ -1380,13 +1385,15 @@ describe('BiorxivFullTextService', () => {
 
     it('does not cache a blocked result — the next call retries the origin', async () => {
       const ctx = tenantCtx();
-      mockFetch.mockRejectedValueOnce(httpError(403));
+      mockFetch
+        .mockRejectedValueOnce(httpError(403))
+        .mockResolvedValueOnce(Response.json({ resultList: { result: [] } }));
       const blocked = await service.fetchFullText('biorxiv', DOI, '2', startCallDeadline(), ctx);
       expect(blocked.kind).toBe('unavailable');
 
       const retried = await service.fetchFullText('biorxiv', DOI, '2', startCallDeadline(), ctx);
       expect(retried.kind).toBe('article');
-      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect(mockFetch).toHaveBeenCalledTimes(3);
     });
 
     it('does not cache a rate-limited result — the next call retries the origin', async () => {
@@ -1526,6 +1533,31 @@ describe('BiorxivFullTextService', () => {
           expect(options.signal).not.toBe(ctx.signal);
         }
       });
+
+      it.each(['search', 'xml'])(
+        'charges a stalled Europe PMC %s to the same deadline',
+        async (stage) => {
+          const deadline = startCallDeadline();
+          vi.advanceTimersByTime(42000);
+          mockFetch.mockRejectedValueOnce(httpError(403)).mockRejectedValueOnce(httpError(404));
+          if (stage === 'xml')
+            mockFetch.mockResolvedValueOnce(
+              Response.json({
+                resultList: { result: [{ doi: DOI, source: 'PPR', inEPMC: 'Y', id: 'PPR12345' }] },
+              }),
+            );
+          const { value, elapsedMs } = await settle(
+            service.fetchFullText('biorxiv', DOI, '1', deadline, tenantCtx(), '/source.xml'),
+          );
+          expect(value).toMatchObject({
+            reason: 'upstream_unavailable',
+            jatsStatus: 404,
+            detail: expect.stringContaining('Europe PMC'),
+          });
+          expect(elapsedMs).toBeLessThanOrEqual(8000);
+          expect(origin.startedAt).toHaveLength(1);
+        },
+      );
 
       it('spends only what version resolution left of the budget', async () => {
         const deadline = (Date.now() + 10_000) as CallDeadline;

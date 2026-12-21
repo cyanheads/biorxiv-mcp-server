@@ -1,6 +1,6 @@
 /**
  * @fileoverview EuropePmcService — wraps the EuropePMC REST search endpoint
- * for preprint keyword search. Returns ranked DOI lists used by
+ * for preprint keyword search and exact DOI lookup for JATS full text. Returns ranked DOI lists used by
  * biorxiv_search_preprints for bioRxiv/medRxiv enrichment, and looks up
  * abstracts for records that fall back to EuropePMC metadata: the ranked search
  * uses the `lite` result type, which never carries `abstractText`, so abstracts
@@ -26,7 +26,9 @@ import {
 } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { fetchWithTimeout, type RetryAttempt } from '@cyanheads/mcp-ts-core/utils';
+import { z } from 'zod';
 import { getServerConfig } from '@/config/server-config.js';
+import { readArticleXml } from '@/services/article-xml.js';
 import {
   type CallDeadline,
   describeWait,
@@ -43,7 +45,6 @@ import {
   type EuropePmcResult,
   type EuropePmcSearchResult,
   MAX_SEARCH_LIMIT,
-  type RawEuropePmcSearchResponse,
 } from './types.js';
 
 /**
@@ -161,7 +162,7 @@ function rethrowClassified(err: unknown): never {
       retryable: true,
       ...(retryAfter !== undefined && { retryAfter }),
       recovery: {
-        hint: `Wait ${wait} before querying EuropePMC again — only keyword search reaches this origin, so preprint metadata lookups on api.biorxiv.org are outside this limit.`,
+        hint: `Wait ${wait} before querying EuropePMC again — keyword search and full-text fallback use this origin. Preprint metadata lookups on api.biorxiv.org are outside this limit.`,
       },
     },
     { cause: err },
@@ -189,6 +190,59 @@ export interface SearchOptions {
   server?: string | undefined;
 }
 
+const preprintHit = z.object({
+  source: z.string().trim().min(1),
+  doi: z.string().trim().min(1),
+  inEPMC: z.enum(['Y', 'N']).nullable(),
+  id: z.string().trim().min(1),
+});
+const searchPage = z.object({
+  hitCount: z.int().nonnegative().optional(),
+  nextCursorMark: z.string().nullish(),
+  resultList: z.object({ result: z.array(z.unknown()) }).nullish(),
+});
+const searchRows = z.array(
+  z.object({
+    abstractText: z.string().nullish(),
+    authorString: z.string().nullish(),
+    doi: z.string().nullish(),
+    firstPublicationDate: z.string().nullish(),
+    title: z.string().nullish(),
+  }),
+);
+
+/** Only a continuation can exhaust a positive total without returning rows. */
+function parseSearchPage(text: string, cursorMark = '*') {
+  let json: unknown;
+  try {
+    json = JSON.parse(text);
+  } catch (error) {
+    throw serviceUnavailable('EuropePMC returned invalid search data.', {}, { cause: error });
+  }
+  const page = searchPage.safeParse(json);
+  if (!page.success) throw serviceUnavailable('EuropePMC returned an incomplete search page.');
+  const { resultList, hitCount, nextCursorMark } = page.data;
+  if (!resultList) {
+    throw serviceUnavailable('EuropePMC answered HTTP 200 with no result list.', {
+      reason: EMPTY_BODY_REASON,
+    });
+  }
+  const rows = resultList.result;
+  if (
+    hitCount === 0 ? rows.length > 0 : hitCount !== undefined && cursorMark === '*' && !rows.length
+  ) {
+    throw serviceUnavailable('EuropePMC returned a result list inconsistent with its hit count.');
+  }
+  return { rows, hitCount, nextCursorMark };
+}
+
+function parseRankedPage(text: string, cursorMark = '*') {
+  const page = parseSearchPage(text, cursorMark);
+  const rows = searchRows.safeParse(page.rows);
+  if (!rows.success) throw serviceUnavailable('EuropePMC returned malformed search records.');
+  return { ...page, rows: rows.data };
+}
+
 export class EuropePmcService {
   private readonly baseUrl: string;
   private readonly userAgent: string;
@@ -199,6 +253,89 @@ export class EuropePmcService {
     this.userAgent = serverCfg.mailto
       ? `biorxiv-mcp-server/${SERVER_VERSION} (mailto:${serverCfg.mailto})`
       : `biorxiv-mcp-server/${SERVER_VERSION}`;
+  }
+
+  /** Find a hosted preprint copy. A DOI hit alone cannot confirm a revision. */
+  async fullText(doi: string, deadline: CallDeadline, ctx: Context) {
+    const request = async <T>(
+      url: string,
+      read: (response: Response) => Promise<T>,
+      timeoutMs: number,
+    ) => {
+      try {
+        return await retryWithinBudget(
+          async ({ signal, remainingMs }) => {
+            const response = await fetchWithTimeout(url, Math.min(timeoutMs, remainingMs), ctx, {
+              signal,
+              redirect: 'manual',
+              headers: { 'User-Agent': this.userAgent },
+              errorBodyLimit: 0,
+              expectedStatuses: [404, 429],
+            });
+            return await read(response);
+          },
+          {
+            operation: 'EuropePmcService.fullText',
+            context: ctx,
+            baseDelayMs: 300,
+            signal: ctx.signal,
+            deadline,
+          },
+        );
+      } catch (error) {
+        ctx.signal.throwIfAborted();
+        const status =
+          error instanceof McpError
+            ? (error.data as { status?: number } | undefined)?.status
+            : undefined;
+        if (
+          status !== undefined &&
+          status >= 300 &&
+          status < 500 &&
+          status !== 429 &&
+          status !== 408
+        ) {
+          return { status };
+        }
+        rethrowClassified(error);
+      }
+    };
+    const params = new URLSearchParams({
+      query: `DOI:"${doi.replaceAll('"', '')}" AND SRC:PPR`,
+      format: 'json',
+    });
+    const id = await request(
+      `${this.baseUrl}/search?${params}`,
+      async (response) => {
+        const { rows } = parseSearchPage(await response.text());
+        let incomplete = false;
+        for (const row of rows) {
+          const hit = preprintHit.safeParse(row);
+          if (!hit.success) {
+            incomplete = true;
+            continue;
+          }
+          const record = hit.data;
+          if (
+            record.source === 'PPR' &&
+            record.inEPMC === 'Y' &&
+            /^PPR[0-9]+$/.test(record.id) &&
+            record.doi.toLowerCase() === doi.toLowerCase()
+          )
+            return record.id;
+        }
+        if (incomplete) throw serviceUnavailable('EuropePMC returned incomplete preprint records.');
+        return;
+      },
+      20_000,
+    );
+    if (!id) return;
+    if (typeof id !== 'string') return { searchStatus: id.status };
+    const sourceUrl = `${this.baseUrl}/${id}/fullTextXML?format=xml`;
+    // Generating a full-text document can outlast the search timeout.
+    const data = await request(sourceUrl, readArticleXml, remainingBudgetMs(deadline));
+    if (data instanceof Uint8Array) return { sourceUrl, data };
+    return;
   }
 
   /**
@@ -299,18 +436,12 @@ export class EuropePmcService {
               { url },
             );
           }
-          const data = JSON.parse(text) as RawEuropePmcSearchResponse;
-          // A genuine zero-hit answer still carries an empty `resultList`.
-          if (!data.resultList) {
-            throw serviceUnavailable('EuropePMC answered HTTP 200 with no result list.', {
-              reason: EMPTY_BODY_REASON,
-            });
-          }
-          const rows = data.resultList.result ?? [];
+          const data = parseRankedPage(text, cursorMark);
+          const rows = data.rows;
           const results = rows
             .filter((raw): raw is typeof raw & { doi: string } => raw.doi != null)
             .map((raw): EuropePmcResult => {
-              const title = normalizeUpstreamText(raw.title);
+              const title = normalizeUpstreamText(raw.title ?? undefined);
               return {
                 doi: raw.doi,
                 ...(title && { title }),
@@ -370,8 +501,8 @@ export class EuropePmcService {
         headers: { 'User-Agent': this.userAgent },
         expectedStatuses: EXPECTED_STATUSES,
       });
-      const data = JSON.parse(await response.text()) as RawEuropePmcSearchResponse | null;
-      return data?.resultList != null;
+      parseRankedPage(await response.text());
+      return true;
     } catch (err) {
       if (ctx.signal.aborted) throw err;
       return false;
@@ -427,16 +558,11 @@ export class EuropePmcService {
               { url },
             );
           }
-          const data = JSON.parse(text) as RawEuropePmcSearchResponse;
-          if (!data.resultList) {
-            throw serviceUnavailable('EuropePMC answered HTTP 200 with no result list.', {
-              reason: EMPTY_BODY_REASON,
-            });
-          }
+          const { rows } = parseRankedPage(text);
           const abstracts = new Map<string, string>();
-          for (const raw of data.resultList.result ?? []) {
+          for (const raw of rows) {
             const doi = raw.doi?.toLowerCase();
-            const abstract = normalizeUpstreamText(raw.abstractText);
+            const abstract = normalizeUpstreamText(raw.abstractText ?? undefined);
             if (doi && abstract && !abstracts.has(doi)) abstracts.set(doi, abstract);
           }
           return abstracts;

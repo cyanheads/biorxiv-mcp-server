@@ -618,6 +618,25 @@ describe('canonical early article URLs', () => {
     expect(mockGetDetails).not.toHaveBeenCalled();
   });
 
+  it.each(['crosswalk', 'details'])(
+    'reports an inconsistent %s answer without claiming the API never answered',
+    async (source) => {
+      head.mockResolvedValueOnce(
+        new Response(null, { status: 301, headers: { location: `/content/${MED_DOI}v2` } }),
+      );
+      if (source === 'crosswalk')
+        mockGetPublishedVersion.mockResolvedValue({ preprintDoi: BIO_DOI });
+      else mockGetDetails.mockResolvedValue([{ doi: BIO_DOI, version: '1' }]);
+      const result = await runToolContract(biorxivGetPublishedVersionTool, { doi: MED_EARLY });
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'upstream_unavailable', retryable: true } },
+      });
+      expect(envelopeHint(result)).toMatch(/retry/i);
+      expect(envelopeHint(result)).not.toContain('did not answer');
+      expect(textOf(result)).not.toContain('did not answer');
+    },
+  );
+
   it('validates the configured origin and its path prefix with a legacy numeric DOI', async () => {
     vi.stubEnv('BIORXIV_WEB_BASE_URL', 'https://publisher.example/mirror');
     resetServerConfig();
@@ -685,6 +704,134 @@ describe('canonical early article URLs', () => {
     expect(mockGetPublishedVersion).not.toHaveBeenCalled();
   });
 
+  it('keeps failed prefix verification retryable even when the other prefix matches', async () => {
+    head
+      .mockResolvedValueOnce(new Response(null, { status: 403 }))
+      .mockResolvedValueOnce(
+        new Response(null, { headers: { 'content-type': 'application/pdf' } }),
+      );
+    mockGetDetails
+      .mockResolvedValueOnce([{ doi: BIO_DOI, version: '1' }])
+      .mockRejectedValueOnce(new Error('details unavailable'));
+    const result = await runToolContract(biorxivGetFulltextTool, { doi: BIO_EARLY });
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'upstream_unavailable', retryable: true } },
+    });
+    expect(mockFetchFullText).not.toHaveBeenCalled();
+  });
+
+  it('distinguishes a blocked article and missing PDF from confirmed absence', async () => {
+    head
+      .mockResolvedValueOnce(new Response(null, { status: 403 }))
+      .mockResolvedValueOnce(new Response(null, { status: 404 }));
+    const result = await runToolContract(biorxivGetFulltextTool, { doi: BIO_EARLY });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'early_doi_unresolved',
+          retryable: false,
+          recovery: { hint: expect.stringContaining('includes the DOI and revision') },
+        },
+      },
+    });
+    expect(textOf(result)).toContain('includes the DOI and revision');
+    expect(mockGetDetails).not.toHaveBeenCalled();
+    expect(mockFetchFullText).not.toHaveBeenCalled();
+  });
+
+  it('retries both transient HEAD failures without following redirects', async () => {
+    head
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(new Response(null, { status: 403 }))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(
+        new Response(null, { headers: { 'content-type': 'application/pdf' } }),
+      );
+    mockGetDetails.mockImplementation(async (doi: string) =>
+      doi === BIO_DOI ? [{ doi, version: '1', server: 'biorxiv' }] : [],
+    );
+    vi.useFakeTimers();
+    try {
+      const pending = runToolContract(biorxivGetPreprintTool, { dois: [BIO_EARLY] });
+      await vi.advanceTimersByTimeAsync(5000);
+      const result = await pending;
+      expect(result.structuredContent).toMatchObject({ preprints: [{ doi: BIO_DOI }] });
+      expect(textOf(result)).toContain(BIO_DOI);
+      expect(head.mock.calls.map(([url]) => url)).toEqual([
+        BIO_EARLY,
+        BIO_EARLY,
+        `${BIO_EARLY}.full.pdf`,
+        `${BIO_EARLY}.full.pdf`,
+      ]);
+      for (const [, init] of head.mock.calls)
+        expect(init).toMatchObject({ method: 'HEAD', redirect: 'manual' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('asks for a DOI when both prefixes match a dated publication lookup', async () => {
+    head
+      .mockResolvedValueOnce(new Response(null, { status: 403 }))
+      .mockResolvedValueOnce(
+        new Response(null, { headers: { 'content-type': 'application/pdf' } }),
+      );
+    mockGetDetails.mockImplementation(async (doi: string) => [{ doi, version: '1' }]);
+    const result = await runToolContract(biorxivGetPublishedVersionTool, { doi: MED_EARLY });
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'early_doi_unresolved', retryable: false } },
+    });
+    expect(textOf(result)).toContain('includes the DOI and revision');
+    expect(mockGetPublishedVersion).not.toHaveBeenCalled();
+  });
+
+  it('preserves unresolved dated URLs beside successful DOIs', async () => {
+    head
+      .mockResolvedValueOnce(new Response(null, { status: 403 }))
+      .mockResolvedValueOnce(new Response(null, { status: 404 }));
+    mockGetDetails.mockResolvedValue([{ doi: BIO_DOI, version: '1', server: 'biorxiv' }]);
+    const result = await runToolContract(biorxivGetPreprintTool, { dois: [MED_EARLY, BIO_DOI] });
+    expect(result.structuredContent).toMatchObject({
+      preprints: [{ doi: BIO_DOI }],
+      failed: [
+        {
+          doi: MED_EARLY,
+          reason: 'early_doi_unresolved',
+          retryable: false,
+          error: expect.stringContaining('includes the DOI and revision'),
+        },
+      ],
+    });
+    expect(textOf(result)).toContain('includes the DOI and revision');
+    expect(textOf(result)).toContain('early_doi_unresolved, retryable: false');
+  });
+
+  it.each([429, 503])(
+    'names unresolved links separately from retryable failures (%i)',
+    async (status) => {
+      head.mockImplementation(async (url) => {
+        if (String(url) === MED_EARLY)
+          return new Response(null, { status, headers: { 'retry-after': '90' } });
+        return new Response(null, { status: String(url) === BIO_EARLY ? 403 : 404 });
+      });
+      const result = await runToolContract(biorxivGetPreprintTool, {
+        dois: [MED_EARLY, BIO_EARLY],
+      });
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          message: expect.stringContaining(BIO_EARLY),
+          data: {
+            reason: status === 429 ? 'rate_limited' : 'upstream_unavailable',
+            retryable: true,
+          },
+        },
+      });
+      expect(textOf(result)).toContain(BIO_EARLY);
+      expect(textOf(result)).toContain('includes the DOI and revision');
+      if (status === 429) expect(textOf(result)).toContain('90 seconds');
+    },
+  );
+
   it('does not infer a version from the PDF date when two revisions are on record', async () => {
     head
       .mockResolvedValueOnce(new Response(null, { status: 403 }))
@@ -701,10 +848,54 @@ describe('canonical early article URLs', () => {
     );
     const result = await runToolContract(biorxivGetPreprintTool, { dois: [BIO_EARLY] });
     expect(result.structuredContent).toMatchObject({
-      error: { data: { reason: 'upstream_unavailable' } },
+      error: { data: { reason: 'early_doi_unresolved', retryable: false } },
     });
     expect(textOf(result)).toContain('includes the DOI and revision');
     expect(mockGetDetails).toHaveBeenCalledTimes(2);
+  });
+
+  it('honors a PDF retry delay and stops immediately on its subsequent rate limit', async () => {
+    head
+      .mockResolvedValueOnce(new Response(null, { status: 403 }))
+      .mockResolvedValueOnce(new Response(null, { status: 503, headers: { 'retry-after': '3' } }))
+      .mockResolvedValueOnce(new Response(null, { status: 429, headers: { 'retry-after': '9' } }));
+    vi.useFakeTimers();
+    try {
+      const pending = runToolContract(biorxivGetPublishedVersionTool, { doi: MED_EARLY });
+      await vi.advanceTimersByTimeAsync(2999);
+      expect(head).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1);
+      const result = await pending;
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'rate_limited', retryAfter: 9 } },
+      });
+      expect(textOf(result)).toContain('9 seconds');
+      expect(head).toHaveBeenCalledTimes(3);
+      expect(mockGetDetails).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps exhausted article retries distinct from inconclusive evidence', async () => {
+    head.mockImplementation(async () => new Response(null, { status: 503 }));
+    vi.useFakeTimers();
+    try {
+      const pending = runToolContract(biorxivGetPreprintTool, { dois: [BIO_EARLY] });
+      await vi.advanceTimersByTimeAsync(10000);
+      const result = await pending;
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'upstream_unavailable', retryable: true } },
+      });
+      expect(textOf(result)).toContain('retryable');
+      expect(envelopeHint(result)).toMatch(/retry/i);
+      expect(envelopeHint(result)).not.toContain('api.biorxiv.org');
+      expect(textOf(result)).not.toContain('api.biorxiv.org');
+      expect(mockGetDetails).not.toHaveBeenCalled();
+      expect(head.mock.calls.map(([url]) => url)).toEqual(Array(4).fill(BIO_EARLY));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('reports 429 with its wait, without probing the PDF or details', async () => {
