@@ -40,7 +40,7 @@ bioRxiv and medRxiv preprints, metadata and full text. Search by keyword and aut
 | `biorxiv_search_preprints` | Search preprints by keyword and/or author via EuropePMC for relevance ranking, enriched with bioRxiv/medRxiv metadata |
 | `biorxiv_get_published_version` | Resolve a preprint DOI to its journal publication record (journal DOI, name, published date), or a journal article's DOI to the preprint it was posted as |
 | `biorxiv_list_published_versions` | List preprints that appeared as journal articles within a journal publication-date interval, whenever they were posted, optionally from one publisher |
-| `biorxiv_get_fulltext` | Retrieve a preprint's full text as Markdown from its rendered HTML page or the selected revision's publisher-linked JATS XML |
+| `biorxiv_get_fulltext` | Read a preprint revision as Markdown from publisher HTML, publisher JATS XML, or a matching Europe PMC copy |
 | `biorxiv_list_categories` | List valid subject category strings for bioRxiv and medRxiv |
 
 ## Capability reference
@@ -49,10 +49,10 @@ bioRxiv and medRxiv preprints, metadata and full text. Search by keyword and aut
 
 - Takes DOIs bare or pasted (`https://doi.org/…`, `doi:…`, a `biorxiv.org`/`medrxiv.org` article URL, an article-page suffix such as `.full`, a `vN` or `.vN` revision), scoped to `biorxiv`, `medrxiv`, or `both` (default `both`)
 - Accepts up to 200 entries and processes the first 10 distinct references. Resolved aliases are grouped by DOI, and later references come back in `unprocessed[]` to pass in another call. An unprocessed early URL retains its date and publisher
-- The DOI tools also accept publisher URLs with `/content/{server}/early/YYYY/MM/DD/{id}`, including PDF links. The publisher's redirect identifies the DOI and revision. A verified PDF link can also resolve when the publisher metadata identifies a single possible revision
+- The DOI tools also accept publisher URLs with `/content/{server}/early/YYYY/MM/DD/{id}`, including PDF links. The publisher's redirect identifies the DOI and revision. A verified PDF link can also resolve when the publisher metadata identifies a single possible revision. If the date leaves several revisions possible, pass the article link that includes the DOI and revision
 - Each preprint returns its full revision history in `revisions[]` — title, authors, category, license, `jatsxmlUrl`, `publishedJournalDoi` once accepted, and the `server` it was found on (`biorxiv` or `medrxiv`, ready to pass back as `server`). Funder names are omitted, and `/details` currently sends no awards. The dedicated funder listing in `biorxiv_list_recent` supplies both awards and named funding entries
 - The abstract sits on the latest revision only: the upstream API keeps one abstract per preprint. An earlier revision's own abstract is on its article page, through `biorxiv_get_fulltext` with `version`
-- A DOI that fails lands in `failed[]` with a `reason` (`not_found`, `invalid_doi_format`, `upstream_unavailable`, `rate_limited`) and a `retryable` flag; `not_found` only when every attempted server answered
+- In a partial result, `failed[]` gives each failed reference a `reason` (`not_found`, `invalid_doi_format`, `early_doi_unresolved`, `upstream_unavailable`, `rate_limited`) and a `retryable` flag. An ambiguous dated link is non-retryable. Only a confirmed miss in the selected scope counts as `not_found`
 - After a confirmed miss, an unrecognized suffix on a manuscript-shaped DOI may be identified in the error. The lookup uses the suffix as supplied. Try `server: "both"` for a preprint DOI searched on only one server. If you have a journal article DOI outside the known preprint prefixes (`10.1101/`, `10.64898/`), try `biorxiv_get_published_version`
 
 ---
@@ -100,9 +100,12 @@ bioRxiv and medRxiv preprints, metadata and full text. Search by keyword and aut
 ### `biorxiv_get_fulltext` <sub>tool</sub>
 
 - Takes a DOI, `server` (default `both`), and an optional `version` (or a `vN` or `.vN` suffix; the two must agree, and a version the preprint lacks raises `version_not_found`). An early publisher article URL selects the revision it resolves to
-- The tool tries rendered HTML first. If it returns HTTP 403 or a recognized challenge, the tool tries the JATS XML link published with that revision. `contentFormat` (`html-markdown` or `jats-markdown`) and `sourceUrl` identify the extraction
+- The tool tries HTML first. On HTTP 403 or a recognized challenge it follows the revision's publisher JATS link, if available. If that yields no readable body, the tool checks Europe PMC for XML with the same DOI and an explicit matching revision. A publisher rate limit or transient failure remains retryable
+- A failed fallback keeps the publisher HTML URL and any attempted JATS URL and HTTP error status. An incomplete Europe PMC search is retryable. A refused search reports the status and leaves availability unknown
+- Each chunk identifies the extraction with `contentFormat` (`html-markdown` or `jats-markdown`) and `sourceUrl`. Europe PMC copies also carry `provider: "europepmc"` and, when available, the XML's `license` URL
 - In HTML, caption-only tables keep their captions and `omittedTables` points to their cell values. JATS renders available cells and marks unreadable tables in the Markdown
 - Pages via `offset`/`limit` characters (default 20,000), reporting `totalChars`, `remainingChars`, `hasMore`, and `wordCount`; PDF-only preprints and blocked pages without readable JATS raise `fulltext_unavailable`, routing to `biorxiv_get_preprint`
+- On `fulltext_unavailable`, `sourceUrl` identifies the HTML page. If the tool tried publisher XML, `jatsSourceUrl` identifies that request. A `jatsStatus` such as 403 distinguishes an HTTP error from a document with no readable body
 - A confirmed DOI miss gives the same next steps as `biorxiv_get_preprint`
 
 ---
@@ -119,8 +122,8 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 
 bioRxiv-specific:
 
-- `BiorxivApiService` wraps `api.biorxiv.org` (details, publications, and crosswalk endpoints) and `EuropePmcService` wraps EuropePMC search, both with retry and exponential backoff
-- `BiorxivFullTextService` extracts Markdown from the article pages on `www.biorxiv.org` / `www.medrxiv.org`
+- `BiorxivApiService` wraps `api.biorxiv.org` (details, publications, and crosswalk endpoints) and `EuropePmcService` queries Europe PMC for search results, abstracts and full text, both with retry and exponential backoff
+- `BiorxivFullTextService` extracts Markdown from publisher HTML or revision-specific JATS XML
 - Every upstream retry ladder runs on what is left of the tool call's one 50 s budget, so a hung origin ends before a client's 60 s request timeout — in a classified, retryable error, or, when the step that hung is optional, in a result that says what is missing
 - Queries `biorxiv` and `medrxiv` in parallel when `server="both"`, each result naming the server that answered; a lookup by DOI stops waiting once the server holding that DOI answers
 - Polite `User-Agent` header including a mailto address (`BIORXIV_MAILTO` env var) per Cold Spring Harbor Lab API guidelines
@@ -243,8 +246,8 @@ The image defaults to HTTP transport, stateless session mode, and logs to `/var/
 | `src/config` | Server-specific environment variable parsing and validation with Zod. |
 | `src/mcp-server/tools` | Tool definitions (`*.tool.ts`). Seven tools across bioRxiv and medRxiv. |
 | `src/services/biorxiv` | `BiorxivApiService` — details, publications, and crosswalk endpoint wrappers with retry. |
-| `src/services/biorxiv-fulltext` | `BiorxivFullTextService` — rendered HTML article page fetch and Markdown extraction. |
-| `src/services/europe-pmc` | `EuropePmcService` — preprint keyword/author search endpoint wrapper. |
+| `src/services/biorxiv-fulltext` | `BiorxivFullTextService` — article retrieval, Markdown extraction and per-revision caching. |
+| `src/services/europe-pmc` | `EuropePmcService` — keyword and author search, abstracts and preprint full text. |
 | `tests/` | Unit and integration tests mirroring the `src/` structure. |
 
 ## Development guide

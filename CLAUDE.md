@@ -2,9 +2,9 @@
 
 **Server:** biorxiv-mcp-server
 **Version:** 0.6.2
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.26`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` 2.5.0 (resolved transitively)
+**MCP SDK:** `@modelcontextprotocol/server` 2.6.0 (resolved transitively)
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -200,15 +200,16 @@ src/
                                         #   parseRetryAfterSeconds, findRateLimit, describeWait,
                                         #   startCallDeadline, remainingBudgetMs, ladderBudgetMs,
                                         #   retryWithinBudget, firstHit, CALL_BUDGET_MS, SERVER_VERSION)
-    resolve-early-doi.ts                # Publisher HEAD resolution for date-based article URLs
+    resolve-early-doi.ts                # Resolve dated URLs by HEAD, separating ambiguity from transient failures
+    article-xml.ts                      # Bounded JATS extraction and Europe PMC revision checks
     upstream-text-tables.ts             # Closed tables normalizeUpstreamText reads: Highwire placeholders, section headings
     biorxiv/
       biorxiv-service.ts                # BiorxivApiService — details, funder, pubs, publisher endpoints
       types.ts                          # Domain types (Preprint, PublishedVersion, …)
     biorxiv-fulltext/
-      biorxiv-fulltext-service.ts       # BiorxivFullTextService — HTML or publisher-linked JATS → Markdown, cached per version
+      biorxiv-fulltext-service.ts       # Publisher HTML, publisher JATS or matching Europe PMC XML, cached per version
     europe-pmc/
-      europe-pmc-service.ts             # EuropePmcService — preprint keyword search
+      europe-pmc-service.ts             # EuropePmcService — preprint search, abstracts and full-text XML
       normalize-author.ts               # normalizeAuthor — citation-form author → AUTH: phrase
       query-syntax-hint.ts              # querySyntaxHint — names a clear syntax defect when a query matches nothing
       types.ts                          # EuropePMC response types

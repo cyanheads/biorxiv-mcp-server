@@ -4,7 +4,7 @@ description: Search syntax, identifier origins, and counting gates for the biorx
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.3"
+  version: "1.4"
 ---
 
 ## Scope
@@ -17,7 +17,7 @@ No citation counts and no journal-article content beyond the crosswalk record. P
 
 - **DOI prefix is an era, not a server.** `10.1101/` is the older prefix and `10.64898/` the newer; bioRxiv and medRxiv both issue both, and a preprint keeps its DOI through every revision (`10.1101/2025.11.24.690249` was revised as v2 under `10.1101/` long after new submissions moved to `10.64898/`). Leave `server` at `"both"` for DOI lookups; the response names the server that holds it.
 - **The date inside a DOI is the submission date, not the posting date.** `10.1101/2024.01.03.573434` was posted 2024-01-04; `10.1101/2025.05.22.653117` on 2025-05-27. Read `date` (or `preprintDate` on crosswalk rows) for when a preprint appeared. Older bioRxiv DOIs are plain serials with no date (`10.1101/049882`).
-- **Early publisher links.** The three DOI tools accept date-based article and PDF links. The publisher establishes the DOI and revision. Use the DOI-bearing article link when the early URL cannot be resolved. The date in the early URL alone cannot identify a version.
+- **Early publisher links.** The three DOI tools accept dated article and PDF links. If the publisher cannot identify a single revision, use a link containing the DOI and revision. A posting date alone cannot identify the PDF you read.
 - **Versions.** Each revision has its own title, authors, and date; `biorxiv_get_preprint` lists them. Only the latest revision carries an abstract — the API keeps one per preprint. An earlier revision's own abstract and text come from `biorxiv_get_fulltext` with `version`: `10.1101/049882` v1 opens with a different abstract than the one `biorxiv_get_preprint` returns.
 - **Category strings** come from `biorxiv_list_categories` or from a record's `category` or `preprintCategory` field. Record values are trimmed and lowercased. Blank values are omitted. A local `invalid_category` error can suggest close matches from the effective taxonomy.
 - **Funder** is a ROR ID (`https://ror.org/<id>`), looked up by name at ror.org. A Crossref Funder Registry ID (`100000002`) is not one and is rejected before any request.
@@ -66,4 +66,6 @@ No citation counts and no journal-article content beyond the crosswalk record. P
 - medRxiv, or a journal named in words: list without `publisher` on the one server and match `publishedJournal`, which those rows carry.
 - Deduplicate on `preprintDoi` before counting.
 
-**Read a preprint.** `biorxiv_get_fulltext` returns sections as `## ` headings; every chunk reports `totalChars`, and a `limit` at or above it from `offset` 0 returns the whole text in one call. `contentFormat` and `sourceUrl` identify the extraction. The tool tries HTML first and uses the revision's published JATS XML link on HTTP 403 or a recognized challenge. For caption-only HTML tables, `omittedTables` links to their cells. JATS includes readable cells and marks unavailable tables in the Markdown. To compare what the preprint claimed at first with what it claims now, read `version: 1` beside the latest.
+**Read a preprint.** To compare the original with the latest revision, call `biorxiv_get_fulltext` with `version: 1` and again with the bare DOI. Keep the returned `version` fixed while paging. Every chunk reports `totalChars`. At `offset: 0`, a `limit` of at least that size retrieves the whole text in one call. Look for `##` headings to locate top-level sections and `###` for subsections.
+
+Check `sourceUrl` and `contentFormat` before comparing tables. For caption-only HTML tables, `omittedTables` links to their cells. JATS includes readable cells and marks unavailable tables in the Markdown. After an HTML refusal the tool tries publisher JATS, then a Europe PMC copy only if the XML identifies the same DOI and revision. For `provider: "europepmc"`, cite the returned source and check `license` when present. A copy of another revision cannot stand in for the one you requested.
