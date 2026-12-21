@@ -101,7 +101,7 @@ bioRxiv and medRxiv preprints, metadata and full text. Search by keyword and aut
 
 - Takes a DOI, `server` (default `both`), and an optional `version` (or a `vN` or `.vN` suffix; the two must agree, and a version the preprint lacks raises `version_not_found`). An early publisher article URL selects the revision it resolves to
 - The tool tries HTML first. On HTTP 403 or a recognized challenge it follows the revision's publisher JATS link, if available. If that yields no readable body, the tool checks Europe PMC for XML with the same DOI and an explicit matching revision. A publisher rate limit or transient failure remains retryable
-- A failed fallback keeps the publisher HTML URL and any attempted JATS URL and HTTP error status. An incomplete Europe PMC search is retryable. A refused search reports the status and leaves availability unknown
+- Publisher XML rate limits and 5xx errors stop fallback and identify the XML endpoint in `sourceUrl`. An incomplete Europe PMC search is retryable. A refused search reports the status and leaves availability unknown
 - Each chunk identifies the extraction with `contentFormat` (`html-markdown` or `jats-markdown`) and `sourceUrl`. Europe PMC copies also carry `provider: "europepmc"` and, when available, the XML's `license` URL
 - In HTML, caption-only tables keep their captions and `omittedTables` points to their cell values. JATS renders available cells and marks unreadable tables in the Markdown
 - Pages via `offset`/`limit` characters (default 20,000), reporting `totalChars`, `remainingChars`, `hasMore`, and `wordCount`; PDF-only preprints and blocked pages without readable JATS raise `fulltext_unavailable`, routing to `biorxiv_get_preprint`
