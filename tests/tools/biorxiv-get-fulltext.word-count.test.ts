@@ -33,6 +33,7 @@ const JATS_URL = `${WEB_BASE}${JATS_PATH}`;
 const JATS_MOVED = JATS_PATH.replace('/content/', '/content/medrxiv/');
 const JATS_V2 = JATS_URL.replace('/05/06/', '/05/20/');
 const HTML_URL = `${WEB_BASE}/content/${DOI}v1.full`;
+const PDF_URL = `${HTML_URL}.pdf`;
 let medrxivWebBaseUrl = WEB_BASE;
 const numberedRevisions = [
   { doi: DOI, version: '1', server: 'medrxiv', jatsxmlUrl: JATS_URL },
@@ -137,6 +138,7 @@ const pmcArticle = JATS_ARTICLE.replace(
   `<article-meta xmlns:ali="http://www.niso.org/schemas/ali/1.0/">${articleId}${revision}<permissions><license><ali:license_ref>${license}</ali:license_ref></license></permissions>`,
 );
 function search(response: () => Response = () => Response.json({ resultList: { result: [] } })) {
+  http.route({ match: PDF_URL, respond: () => new Response(null, { status: 404 }) });
   http.route({
     match: (request) =>
       request.url.startsWith(`${PMC}/search?`) &&
@@ -167,6 +169,53 @@ describe('biorxiv_get_fulltext wordCount', { timeout: 30_000 }, () => {
 
   afterEach(() => {
     http.restore();
+  });
+
+  it.each([
+    '<p>We counted trees by district.</p>',
+    '<section><h2>Abstract</h2><p>Short abstract.</p></section><p>We counted trees by district.</p>',
+    '<h2>Abstract</h2><p>Short abstract.</p><h2>Results</h2><p>We counted trees by district.</p>',
+    '<div class="abstract"><p>Short abstract.</p></div>We counted trees by district.',
+    '<h2>Abstract reasoning</h2><p>We counted trees by district.</p>',
+  ])('keeps the article body without requesting a fallback for %s', async (body) => {
+    serveArticle(highwirePage('Letter', body));
+    const reply = await runToolContract(biorxivGetFulltextTool, { doi: DOI });
+    expect(reply.structuredContent).toMatchObject({
+      contentFormat: 'html-markdown',
+      content: expect.stringContaining('We counted trees by district.'),
+    });
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it.each([
+    '<div class="abstract"><h2>Abstract</h2><p>Abstract alone.</p></div>',
+    '<div class="fulltext-view"><div class="abstract"><p>Abstract alone.</p></div></div>',
+    ...[
+      '<h2>Title</h2><div class="section abstract"><p>Abstract alone.</p></div>',
+      '<h2>ABSTRACT</h2><p>Abstract alone.</p>',
+      '<h3><span>Abstract:</span></h3><div><p>Summary only.</p></div>',
+      '<div class="abstract"><p>Summary.</p></div><h2>Introduction</h2>',
+      '<section role="doc-abstract"><p>Summary.</p></section><h3>Methods</h3>',
+      '<div class="abstract"><p>Summary.</p></div><div class="section ref-list"><h2>References</h2></div>',
+    ].map((body) => `<div class="fulltext-view">${body}</div>`),
+    '<article><h2>Abstract</h2><p>Summary only.</p><h2>Results</h2></article>',
+    '<div class="fulltext-view"> </div><nav>Subject areas</nav>',
+    '',
+  ])('continues to the selected JATS source for incomplete HTML %s', async (fragment) => {
+    http.route({
+      match: HTML_URL,
+      respond: () => new Response(`<html><body>${fragment}</body></html>`),
+    });
+    http.route({ match: JATS_URL, respond: () => new Response(JATS_ARTICLE) });
+    const reply = await runToolContract(biorxivGetFulltextTool, { doi: DOI, version: 1 });
+    expect(reply.structuredContent).toMatchObject({
+      contentFormat: 'jats-markdown',
+      sourceUrl: JATS_URL,
+    });
+    expect(reply.content).toContainEqual(
+      expect.objectContaining({ text: expect.stringContaining('Neighborhood parks') }),
+    );
+    expect(http.calls).toHaveLength(2);
   });
 
   it('counts the words of a sparse article from the served Markdown', async () => {
@@ -279,6 +328,16 @@ describe('biorxiv_get_fulltext wordCount', { timeout: 30_000 }, () => {
 
   it.each([
     ['unreadable', '<html>Publisher gateway page</html>'],
+    ...[
+      '<article-version article-version-type="number">2</article-version>',
+      '<article-version-alternatives><article-version>2</article-version></article-version-alternatives>',
+      '<article-version>1</article-version><article-version>2</article-version>',
+      `<article-id pub-id-type="other" hwp:sub-type="pisa">medrxiv;${DOI.split('/')[1]}v2</article-id><article-version>1.2</article-version>`,
+      '<article-id pub-id-type="other" hwp:sub-type="pisa">biorxiv;2019.01.01.000099v1</article-id>',
+    ].map((identity) => [
+      'a different revision',
+      JATS_ARTICLE.replace('<article-meta>', `<article-meta>${identity}`),
+    ]),
     [
       'front matter only',
       '<article><front><article-meta><abstract><p>Abstract only.</p></abstract></article-meta></front></article>',
@@ -308,8 +367,55 @@ describe('biorxiv_get_fulltext wordCount', { timeout: 30_000 }, () => {
       expect(reply.structuredContent).not.toHaveProperty('error.data.jatsStatus');
       expect(text).toContain('biorxiv_get_preprint');
     }
-    expect(http.calls).toHaveLength(6);
+    expect(http.calls).toHaveLength(8);
   });
+
+  it.each([
+    '<article-version article-version-type="status">preprint</article-version>',
+    `<article-id pub-id-type="other" hwp:sub-type="pisa">medrxiv;${DOI.split('/')[1]}v1</article-id><article-version>1.1</article-version>`,
+    '<article-version>1</article-version>',
+    '<article-version-alternatives><article-version article-version-type="number">1</article-version></article-version-alternatives>',
+  ])('keeps linked publisher XML with compatible identity %s', async (identity) => {
+    http.route({
+      match: HTML_URL,
+      respond: () => new Response('<div class="abstract">Only.</div>'),
+    });
+    http.route({
+      match: JATS_URL,
+      respond: () =>
+        new Response(JATS_ARTICLE.replace('<article-meta>', `<article-meta>${identity}`)),
+    });
+    const reply = await runToolContract(biorxivGetFulltextTool, { doi: DOI, version: 1 });
+    expect(reply.structuredContent).toMatchObject({
+      sourceUrl: JATS_URL,
+      contentFormat: 'jats-markdown',
+      version: '1',
+    });
+    expect(reply.structuredContent).not.toHaveProperty('provider');
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it.each(['1.2', '2.1'])(
+    'reads the publisher revision from the Highwire identifier, not the dotted XML version %s',
+    async (value) => {
+      const identity = `<article-id pub-id-type="other" hwp:sub-type="pisa">medrxiv;${DOI.split('/')[1]}v2</article-id><article-version>${value}</article-version>`;
+      http.route({
+        match: HTML_URL.replace('v1.full', 'v2.full'),
+        respond: () => new Response(null, { status: 403 }),
+      });
+      http.route({
+        match: JATS_V2,
+        respond: () =>
+          new Response(JATS_ARTICLE.replace('<article-meta>', `<article-meta>${identity}`)),
+      });
+      const reply = await runToolContract(biorxivGetFulltextTool, { doi: DOI, version: 2 });
+      expect(reply.structuredContent).toMatchObject({
+        sourceUrl: JATS_V2,
+        version: '2',
+        contentFormat: 'jats-markdown',
+      });
+    },
+  );
 
   it.each([
     'https://www.biorxiv.org/content/unrelated.source.xml',
@@ -326,7 +432,7 @@ describe('biorxiv_get_fulltext wordCount', { timeout: 30_000 }, () => {
     const reply = await runToolContract(biorxivGetFulltextTool, { doi: DOI, version: 1 });
     expect(reply.isError).toBe(true);
     expect(JSON.stringify(reply)).not.toContain(location);
-    expect(http.calls).toHaveLength(3);
+    expect(http.calls).toHaveLength(4);
   });
 
   it('omits query credentials and fragments from publisher XML diagnostics', async () => {
@@ -447,7 +553,7 @@ describe('biorxiv_get_fulltext wordCount', { timeout: 30_000 }, () => {
       expect((await call()).structuredContent).toMatchObject({
         error: { data: { reason: 'fulltext_unavailable', jatsStatus: 404 } },
       });
-      expect(http.calls).toHaveLength(3);
+      expect(http.calls).toHaveLength(4);
     });
 
     it.each([
@@ -517,7 +623,7 @@ describe('biorxiv_get_fulltext wordCount', { timeout: 30_000 }, () => {
       const text = reply.content.map((block) => (block.type === 'text' ? block.text : '')).join('');
       expect(text).toContain('biorxiv_get_preprint');
       expect(text.includes('Europe PMC has v2')).toBe(label === 'different version');
-      expect(http.calls).toHaveLength(4);
+      expect(http.calls).toHaveLength(5);
     });
 
     it('accepts verified XML without a license when no publisher source was supplied', async () => {
@@ -627,7 +733,7 @@ describe('biorxiv_get_fulltext wordCount', { timeout: 30_000 }, () => {
         },
       });
       expect(reply.content).toContainEqual(expect.objectContaining({ text: detail }));
-      expect(http.calls).toHaveLength(3);
+      expect(http.calls).toHaveLength(4);
     });
 
     it.each([

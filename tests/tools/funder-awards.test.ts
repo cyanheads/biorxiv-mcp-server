@@ -21,6 +21,8 @@ import { initEuropePmcService } from '@/services/europe-pmc/europe-pmc-service.j
 vi.mock('@/config/server-config.js', () => ({
   getServerConfig: () => ({
     apiBaseUrl: 'https://api.biorxiv.org',
+    biorxivWebBaseUrl: 'https://www.biorxiv.org',
+    medrxivWebBaseUrl: 'https://www.medrxiv.org',
     europePmcBaseUrl: 'https://www.ebi.ac.uk/europepmc/webservices/rest',
     clampLimits: true,
   }),

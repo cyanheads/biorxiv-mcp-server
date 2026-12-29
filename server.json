@@ -22,6 +22,12 @@
       "version": "0.6.3",
       "environmentVariables": [
         {
+          "name": "BIORXIV_SAVE_DIR",
+          "description": "Absolute path to an existing folder. Leave blank to disable local PDF saves.",
+          "format": "string",
+          "isRequired": false
+        },
+        {
           "name": "BIORXIV_MAILTO",
           "description": "Contact email for User-Agent header \u2014 optional, for polite API access.",
           "format": "string",
@@ -29,14 +35,14 @@
         },
         {
           "name": "BIORXIV_WEB_BASE_URL",
-          "description": "bioRxiv website base URL for article HTML, dated link resolution, and publisher XML links.",
+          "description": "bioRxiv website base URL for dated links, HTML, XML, PDFs and figures.",
           "format": "string",
           "isRequired": false,
           "default": "https://www.biorxiv.org"
         },
         {
           "name": "MEDRXIV_WEB_BASE_URL",
-          "description": "medRxiv website base URL for article HTML, dated link resolution, and publisher XML links.",
+          "description": "medRxiv website base URL for dated links, HTML, XML, PDFs and figures.",
           "format": "string",
           "isRequired": false,
           "default": "https://www.medrxiv.org"
@@ -81,14 +87,14 @@
         },
         {
           "name": "BIORXIV_WEB_BASE_URL",
-          "description": "bioRxiv website base URL for article HTML, dated link resolution, and publisher XML links.",
+          "description": "bioRxiv website base URL for dated links, HTML, XML, PDFs and figures.",
           "format": "string",
           "isRequired": false,
           "default": "https://www.biorxiv.org"
         },
         {
           "name": "MEDRXIV_WEB_BASE_URL",
-          "description": "medRxiv website base URL for article HTML, dated link resolution, and publisher XML links.",
+          "description": "medRxiv website base URL for dated links, HTML, XML, PDFs and figures.",
           "format": "string",
           "isRequired": false,
           "default": "https://www.medrxiv.org"

@@ -24,6 +24,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getBiorxivApiService } from '@/services/biorxiv/biorxiv-service.js';
 import type { BiorxivServer, PreprintRevision } from '@/services/biorxiv/types.js';
+import { isNumberedRevision, pdfUrl } from '@/services/download-pdf.js';
 import { EARLY_DOI_RECOVERY, resolveEarlyDoi } from '@/services/resolve-early-doi.js';
 import {
   describeWait,
@@ -37,7 +38,7 @@ import {
 
 // Upstream free text is escaped as it is interpolated so it renders literally;
 // DOIs and URLs stay raw because agents copy them back into calls.
-function formatRevision(r: PreprintRevision): string {
+function formatRevision(r: z.infer<typeof RevisionSchema>): string {
   const lines: string[] = [];
   lines.push(`#### v${r.version ?? '?'} — ${r.date ?? 'unknown date'}`);
   if (r.title) lines.push(`**Title:** ${escapeMarkdown(r.title)}`);
@@ -53,12 +54,13 @@ function formatRevision(r: PreprintRevision): string {
     lines.push(`**Institution:** ${escapeMarkdown(r.authorCorrespondingInstitution)}`);
   if (r.awards) lines.push(`**Awards:** ${escapeMarkdown(r.awards.join('; '))}`);
   if (r.jatsxmlUrl) lines.push(`**JATS XML:** ${r.jatsxmlUrl}`);
+  if (r.pdfUrl) lines.push(`**PDF:** ${r.pdfUrl}`);
   if (r.publishedJournalDoi) lines.push(`**Published Journal DOI:** ${r.publishedJournalDoi}`);
   if (r.abstract) lines.push(`\n**Abstract:** ${escapeMarkdown(r.abstract)}`);
   return lines.join('\n');
 }
 
-function formatPreprint(doi: string, revisions: PreprintRevision[]): string {
+function formatPreprint(doi: string, revisions: z.infer<typeof RevisionSchema>[]): string {
   if (revisions.length === 0) return '';
   const latest = revisions[revisions.length - 1];
   const lines: string[] = [];
@@ -90,6 +92,10 @@ const RevisionSchema = z.object({
   license: z.string().optional().describe('License identifier.'),
   category: z.string().optional().describe('Subject category.'),
   jatsxmlUrl: z.string().optional().describe('URL to the JATS XML full-text.'),
+  pdfUrl: z
+    .string()
+    .optional()
+    .describe('Publisher PDF link for this numbered revision. Availability is not checked.'),
   abstract: z
     .string()
     .optional()
@@ -123,8 +129,9 @@ function echoEntries(entries: readonly string[]): string {
 
 export const biorxivGetPreprintTool = tool('biorxiv_get_preprint', {
   title: 'Get Preprint by DOI',
+  inputAliases: { doi: 'dois' },
   description:
-    'Fetch metadata, all revisions, JATS XML links, and the published journal DOI for bioRxiv or medRxiv preprints. The API supplies the abstract for the latest revision only. Accepts DOIs of the form 10.NNNN/… and publisher article links, including dated early PDF URLs. Checks the first 10 distinct valid references and returns the rest in unprocessed[] for the next call. Unparseable entries go to failed[]. Successful references to the same DOI share one result. With server="both" (default), checks both servers for a bare DOI and uses the named publisher for a dated early link. The revisions name the answering server. failed[] reports each unsuccessful reference with a reason and retryable flag. A rate-limited entry carries the requested wait when supplied. Results follow input order.',
+    'Fetch metadata, all revisions, JATS XML and revision PDF links, and the published journal DOI for bioRxiv or medRxiv preprints. The API supplies the abstract for the latest revision only. Accepts DOIs of the form 10.NNNN/… and publisher article links, including dated early PDF URLs. Checks the first 10 distinct valid references and returns the rest in unprocessed[] for the next call. Unparseable entries go to failed[]. Successful references to the same DOI share one result. With server="both" (default), checks both servers for a bare DOI and uses the named publisher for a dated early link. The revisions name the answering server. failed[] reports each unsuccessful reference with a reason and retryable flag. A rate-limited entry carries the requested wait when supplied. Results follow input order.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -442,14 +449,19 @@ export const biorxivGetPreprintTool = tool('biorxiv_get_preprint', {
     // first or the DOIs left in unprocessed.
     ctx.signal.throwIfAborted();
 
-    const preprints: PreprintResult[] = [];
+    const preprints: { doi: string; revisions: z.infer<typeof RevisionSchema>[] }[] = [];
     const resolvedDois = new Set<string>();
     const failed: FailedResult[] = [];
     for (const entry of settledEntries) {
       if ('revisions' in entry) {
         if (resolvedDois.has(entry.doi)) continue;
         resolvedDois.add(entry.doi);
-        preprints.push(entry);
+        const revisions = entry.revisions.map((row) =>
+          isNumberedRevision(row)
+            ? { ...row, pdfUrl: pdfUrl(row.server, row.doi, row.version) }
+            : row,
+        );
+        preprints.push({ doi: entry.doi, revisions });
       } else failed.push(entry);
     }
 
@@ -550,7 +562,7 @@ export const biorxivGetPreprintTool = tool('biorxiv_get_preprint', {
       lines.push(`## Preprints (${result.preprints.length})`);
       for (const p of result.preprints) {
         lines.push('');
-        lines.push(formatPreprint(p.doi, p.revisions as PreprintRevision[]));
+        lines.push(formatPreprint(p.doi, p.revisions));
       }
     }
 

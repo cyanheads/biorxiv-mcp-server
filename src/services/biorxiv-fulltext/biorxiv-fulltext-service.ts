@@ -1,9 +1,9 @@
 /**
  * @fileoverview BiorxivFullTextService — fetches a preprint's rendered full-text
  * HTML page from the bioRxiv/medRxiv website (`www.{server}.org/content/{doi}v{N}.full`)
- * and extracts readable Markdown via the framework HTML extractor. A refused
+ * and extracts readable Markdown via the framework HTML extractor. A refused or empty
  * page falls back to the selected revision's publisher-advertised JATS XML,
- * then to a revision verified from Europe PMC.
+ * then to a revision verified from Europe PMC and finally the publisher PDF.
  * The HTML page is
  * reshaped first (`prepareArticlePage`) so the extractor keeps inline citation
  * labels, reference text, and every article block, renders each figure and
@@ -19,7 +19,7 @@
  * the extractor.
  *
  * Extracted articles are cached in `ctx.state` under
- * `fulltext/v6/{server}/{doi}/{version}` for {@link FULLTEXT_CACHE_TTL_SECONDS}
+ * `fulltext/v7/{server}/{doi}/{version}` for {@link FULLTEXT_CACHE_TTL_SECONDS}
  * seconds, so paging a long article with offset/limit costs one origin fetch and
  * one extraction instead of one per chunk. `ctx.state` is tenant-scoped, which is
  * the intended blast radius — no cross-tenant or process-wide sharing. Only
@@ -34,11 +34,17 @@ import type { Context } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { McpError } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
-import { defaultIsTransient, fetchWithTimeout, htmlExtractor } from '@cyanheads/mcp-ts-core/utils';
+import {
+  BoundedCache,
+  defaultIsTransient,
+  fetchWithTimeout,
+  htmlExtractor,
+} from '@cyanheads/mcp-ts-core/utils';
 import { parseHTML } from 'linkedom';
 import { getServerConfig } from '@/config/server-config.js';
 import { extractJats, readArticleXml } from '@/services/article-xml.js';
 import type { BiorxivServer } from '@/services/biorxiv/types.js';
+import { downloadPdf, pdfUrl } from '@/services/download-pdf.js';
 import { getEuropePmcService } from '@/services/europe-pmc/europe-pmc-service.js';
 import {
   type CallDeadline,
@@ -48,14 +54,14 @@ import {
   retryWithinBudget,
   SERVER_VERSION,
 } from '@/services/shared.js';
+import { readPdfArticle } from './pdf-worker.js';
 
 /**
  * bioRxiv/medRxiv render their article pages on the Highwire platform, whose
  * main full-text container is `<div class="article fulltext-view">`. Defuddle's
  * auto-detection latches onto the reference apparatus on these pages and misses
- * the body; pointing it at this selector captures the full article text. When
- * the selector matches nothing, Defuddle falls back to auto-detection, so it is
- * always safe to pass.
+ * the body. Require the container before extraction because Defuddle auto-detects
+ * an article in the abstract or navigation when the selector misses.
  */
 const FULLTEXT_CONTENT_SELECTOR = '.fulltext-view';
 
@@ -87,12 +93,10 @@ const XML_MAX_REDIRECTS = 5;
 const FULLTEXT_CACHE_TTL_SECONDS = 3_600;
 
 /**
- * Generation 6 stores the extraction format. Generation 5 contains equivalent
- * HTML extracts without that field and is read through for existing page walks.
- * Older generations hold different Markdown and cannot preserve page offsets.
+ * Generations 5 and 6 could cache the abstract alone as the article.
  */
 const cacheKeyFor = (server: BiorxivServer, doi: string, version: string): string =>
-  `fulltext/v6/${server}/${doi}/${version}`;
+  `fulltext/v7/${server}/${doi}/${version}`;
 
 /**
  * The block elements Defuddle's low-score removal scores (`BLOCK_ELEMENTS` in
@@ -216,6 +220,40 @@ function namesEveryItem(list: PageElement, text: string): boolean {
   return true;
 }
 
+const NON_BODY =
+  '.abstract, .abstract-view, #abstract, [role="doc-abstract"], .contributors, .footnotes, .article-title, nav, script, style, header, footer';
+
+/**
+ * Headings can outlive their section text on a landing page. An unwrapped
+ * abstract runs to the next peer heading or the end of its container.
+ * Walk siblings together so a following unheaded paragraph outside the
+ * abstract's container still counts as body text.
+ */
+function hasArticleBody(root: PageElement): boolean {
+  if (root.matches(NON_BODY)) return false;
+  const pending = [root];
+  for (let parent = pending.pop(); parent; parent = pending.pop()) {
+    let abstractLevel: number | undefined;
+    for (const child of parent.childNodes) {
+      if (child.nodeType === child.TEXT_NODE && !abstractLevel && child.textContent?.trim())
+        return true;
+      if (child.nodeType !== child.ELEMENT_NODE) continue;
+      const element = child as PageElement;
+      if (/^h[1-6]$/.test(element.localName)) {
+        const level = Number(element.localName[1]);
+        if (!abstractLevel || level <= abstractLevel) {
+          abstractLevel = /^abstract\s*:?$/i.test(collapseSpace(element.textContent))
+            ? level
+            : undefined;
+        }
+      } else if (!abstractLevel && !element.matches(NON_BODY)) {
+        pending.push(element);
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Rewrites the article container so the extractor keeps what its cleanup rules
  * strip from Highwire pages, and lists the tables the page carries no cells for.
@@ -302,17 +340,21 @@ function namesEveryItem(list: PageElement, text: string): boolean {
  *
  * Each pass that queries a match's subtree runs over the outermost matches only
  * ({@link outermost}), so the reshaping runs in linear time.
- * A page without the container is returned unchanged. An `href` that does not
+ * Plain semantic articles without Highwire markup pass through unchanged.
+ * An `href` that does not
  * parse as a URL counts as no link: the page is upstream markup, and one bad
  * link must not cost the caller the whole article.
  */
-function prepareArticlePage(
-  html: string,
-  sourceUrl: string,
-): { html: string; omittedTables: OmittedTable[] } {
+function prepareArticlePage(html: string, sourceUrl: string) {
   const { document } = parseHTML(html);
   const view = document.querySelector(FULLTEXT_CONTENT_SELECTOR);
-  if (!view) return { html, omittedTables: [] };
+  if (!view) {
+    // A plain HTML article can supply a body without Highwire markup.
+    const article = document.querySelector('article');
+    if (!article?.querySelector('p') || !hasArticleBody(article)) return;
+    return { html, omittedTables: [], largeImages: {} };
+  }
+  if (!hasArticleBody(view)) return;
 
   for (const anchor of outermost(view, 'a[class^="xref-"]')) {
     anchor.replaceWith(document.createTextNode(anchor.textContent ?? ''));
@@ -364,6 +406,7 @@ function prepareArticlePage(
     paragraph.replaceWith(...parts);
   }
 
+  const largeImages: Record<string, string> = Object.create(null);
   for (const figure of outermost(view, 'div.fig')) {
     for (const links of figure.querySelectorAll('ul.highwire-figure-links')) links.remove();
     const label =
@@ -372,6 +415,11 @@ function prepareArticlePage(
     for (const [index, holder] of holders.entries()) {
       const src = imageSource(holder.querySelector('img'));
       if (!src) continue;
+      const thumb = URL.parse(src, sourceUrl);
+      const href = holder.querySelector('a[href]')?.getAttribute('href');
+      const large = href ? URL.parse(href, sourceUrl) : null;
+      if (thumb)
+        largeImages[thumb.href] = large?.pathname.includes('.large.') ? large.href : thumb.href;
       const image = document.createElement('img');
       image.setAttribute('src', src);
       image.setAttribute(
@@ -464,7 +512,7 @@ function prepareArticlePage(
     if (!unmarked.has(block)) block.setAttribute('role', 'article');
   }
 
-  return { html: document.toString(), omittedTables };
+  return { html: document.toString(), omittedTables, largeImages };
 }
 
 /**
@@ -474,12 +522,7 @@ function prepareArticlePage(
  */
 async function readCachedArticle(ctx: Context, key: string): Promise<CachedArticle | undefined> {
   try {
-    const current = await ctx.state.get<CachedArticle>(key);
-    if (current) return current;
-    const legacy = await ctx.state.get<Omit<CachedArticle, 'contentFormat'>>(
-      key.replace('fulltext/v6/', 'fulltext/v5/'),
-    );
-    if (legacy) return { ...legacy, contentFormat: 'html-markdown' };
+    return (await ctx.state.get<CachedArticle>(key)) ?? undefined;
   } catch (err) {
     ctx.log.warning('Full-text cache read failed — falling through to the origin', {
       key,
@@ -487,6 +530,34 @@ async function readCachedArticle(ctx: Context, key: string): Promise<CachedArtic
     });
   }
   return undefined;
+}
+
+/** Keep binary sources out of JSON state and bound memory across all tenant partitions. */
+const pdfFiles = new BoundedCache<Uint8Array>({
+  name: 'fulltext-pdf',
+  maxBytes: 64 * 1024 * 1024,
+  ttlMs: FULLTEXT_CACHE_TTL_SECONDS * 1000,
+  sizeOf: (bytes) => bytes.byteLength,
+});
+
+/** Reload evicted PDF bytes only when a later page needs a picture. */
+export async function getCachedPdf(
+  server: BiorxivServer,
+  doi: string,
+  version: string,
+  ctx: Context,
+  deadline: CallDeadline,
+): Promise<Uint8Array | 'rate_limited' | undefined> {
+  ctx.signal.throwIfAborted();
+  const key = JSON.stringify([ctx.tenantId, server, pdfUrl(server, doi, version)]);
+  const cached = ctx.tenantId === undefined ? undefined : pdfFiles.get(key);
+  if (cached) return cached;
+  const result = await downloadPdf(server, doi, version, deadline, ctx);
+  if (result.kind === 'unavailable')
+    return result.reason === 'rate_limited' ? 'rate_limited' : undefined;
+  if (ctx.tenantId !== undefined) pdfFiles.set(key, result.bytes);
+  ctx.signal.throwIfAborted();
+  return result.bytes;
 }
 
 /** Writes an extraction to the cache; a storage failure only costs the next page a refetch. */
@@ -550,7 +621,10 @@ export type FullTextFetchResult =
   | {
       kind: 'article';
       markdown: string;
-      contentFormat: 'html-markdown' | 'jats-markdown';
+      contentFormat: 'html-markdown' | 'jats-markdown' | 'pdf-markdown';
+      pdfNotice?: string;
+      pdfBytes?: Uint8Array;
+      largeImages?: Record<string, string>;
       provider?: 'europepmc';
       license?: string;
       title?: string;
@@ -569,15 +643,18 @@ export type FullTextFetchResult =
        * in prose — an HTTP-date read as seconds renders nonsense.
        */
       retryAfter?: number;
-      representation?: 'jats' | 'europepmc';
+      representation?: 'jats' | 'europepmc' | 'pdf';
       jatsSourceUrl?: string;
       jatsStatus?: number;
       sourceUrl: string;
     };
 
 /** The article payload as written to (and read back from) the `ctx.state` cache. */
-type CachedArticle = Omit<Extract<FullTextFetchResult, { kind: 'article' }>, 'kind'>;
-type HtmlFetchResult = FullTextFetchResult | { kind: 'refused'; detail: string; sourceUrl: string };
+type CachedArticle = Omit<Extract<FullTextFetchResult, { kind: 'article' }>, 'kind' | 'pdfBytes'>;
+type HtmlFetchResult =
+  | FullTextFetchResult
+  | { kind: 'refused'; detail: string; sourceUrl: string }
+  | { kind: 'empty'; detail: string; sourceUrl: string };
 
 function httpFailure(error: unknown) {
   return error instanceof McpError
@@ -652,8 +729,8 @@ export class BiorxivFullTextService {
    * Resolves to `{ kind: 'article', markdown, ... }` on success, or
    * `{ kind: 'unavailable', reason }` when the page is blocked (Cloudflare 403 /
    * challenge), rate-limited (429), missing, or yields no extractable text
-   * (PDF-only preprints). Publisher outages bubble after retry. A Europe PMC
-   * outage carries the publisher diagnostics alongside its retryable reason.
+   * across the eligible sources. PDF retrieval requires a verified revision.
+   * Europe PMC and PDF failures preserve the earlier publisher diagnostics.
    *
    * A successful extraction is served from the tenant-scoped `ctx.state` cache on
    * subsequent calls for the same server/DOI/version, so offset paging does not
@@ -666,6 +743,7 @@ export class BiorxivFullTextService {
     deadline: CallDeadline,
     ctx: Context,
     jatsxmlUrl?: string,
+    revisionVerified = false,
   ): Promise<FullTextFetchResult> {
     const encodedDoi = doi.split('/').map(encodeURIComponent).join('/');
     const sourceUrl = `${this.webBaseUrls[server]}/content/${encodedDoi}v${version}.full`;
@@ -676,17 +754,18 @@ export class BiorxivFullTextService {
     const cacheKey = ctx.tenantId === undefined ? undefined : cacheKeyFor(server, doi, version);
     if (cacheKey) {
       const cached = await readCachedArticle(ctx, cacheKey);
-      if (cached) {
+      ctx.signal.throwIfAborted();
+      if (cached && (revisionVerified || cached.contentFormat !== 'pdf-markdown')) {
         ctx.log.debug('Serving full text from cache', { cacheKey, sourceUrl: cached.sourceUrl });
         return { kind: 'article', ...cached };
       }
     }
 
     let result = await this.fetchHtml(sourceUrl, deadline, ctx);
-    if (result.kind === 'refused') {
+    if (result.kind === 'refused' || result.kind === 'empty') {
       const publisher = `https://www.${server}.org`;
       const xml = articleXmlUrl(jatsxmlUrl, new URL(sourceUrl), publisher);
-      const fallback = xml && (await this.fetchJats(xml, publisher, doi, deadline, ctx));
+      const fallback = xml && (await this.fetchJats(xml, publisher, doi, version, deadline, ctx));
       if (fallback && fallback.kind !== 'miss') {
         result = fallback;
       } else {
@@ -697,7 +776,7 @@ export class BiorxivFullTextService {
           : "The revision's JATS source did not yield a readable body.";
         const miss: Unavailable = {
           kind: 'unavailable',
-          reason: 'blocked',
+          reason: result.kind === 'empty' ? 'empty' : 'blocked',
           sourceUrl,
           detail: jatsSourceUrl
             ? `${result.detail} ${xmlDetail} HTML: ${sourceUrl} JATS: ${jatsSourceUrl}`
@@ -709,14 +788,68 @@ export class BiorxivFullTextService {
           status === 408
             ? { ...miss, reason: 'upstream_unavailable', representation: 'jats' }
             : await this.fetchEuropePmc(doi, version, deadline, ctx, miss);
+        if (
+          revisionVerified &&
+          result.kind === 'unavailable' &&
+          (result.reason === 'blocked' || result.reason === 'empty')
+        ) {
+          result = await this.fetchPdf(server, doi, version, deadline, ctx, result);
+        }
       }
     }
     ctx.signal.throwIfAborted();
     if (cacheKey && result.kind === 'article') {
-      const { kind: _, ...article } = result;
+      const { kind: _, pdfBytes, ...article } = result;
       await writeCachedArticle(ctx, cacheKey, article);
+      if (pdfBytes)
+        pdfFiles.set(JSON.stringify([ctx.tenantId, server, article.sourceUrl]), pdfBytes);
+      ctx.signal.throwIfAborted();
     }
     return result;
+  }
+
+  private async fetchPdf(
+    server: BiorxivServer,
+    doi: string,
+    version: string,
+    deadline: CallDeadline,
+    ctx: Context,
+    miss: Unavailable,
+  ): Promise<FullTextFetchResult> {
+    const pdf = await downloadPdf(server, doi, version, deadline, ctx);
+    if (pdf.kind === 'unavailable') {
+      return {
+        ...miss,
+        representation: 'pdf',
+        detail: `${miss.detail} ${pdf.detail}`,
+        reason:
+          pdf.reason === 'rate_limited' || pdf.reason === 'upstream_unavailable'
+            ? pdf.reason
+            : miss.reason,
+        ...(pdf.retryAfter !== undefined && { retryAfter: pdf.retryAfter }),
+      };
+    }
+    try {
+      const article = await readPdfArticle(pdf.bytes, pdf.sourceUrl, deadline, ctx);
+      if (!article)
+        return { ...miss, detail: `${miss.detail} The PDF yielded no readable article body.` };
+      return {
+        kind: 'article',
+        ...article,
+        sourceUrl: pdf.sourceUrl,
+        contentFormat: 'pdf-markdown',
+        pdfBytes: pdf.bytes,
+      };
+    } catch (error) {
+      ctx.signal.throwIfAborted();
+      if (!(error instanceof McpError && defaultIsTransient(error))) throw error;
+      return {
+        ...miss,
+        reason: 'upstream_unavailable',
+        representation: 'pdf',
+        detail: `${miss.detail} PDF extraction could not finish.`,
+      };
+    }
   }
 
   private async fetchEuropePmc(
@@ -736,7 +869,7 @@ export class BiorxivFullTextService {
           detail: `${miss.detail} Europe PMC search returned HTTP ${copy.searchStatus}. Whether a copy is available is unknown.`,
         };
       }
-      const result = extractJats(copy.data, copy.sourceUrl, doi, version);
+      const result = extractJats(copy.data, copy.sourceUrl, doi, version, 'europepmc');
       if (result?.kind === 'different')
         return {
           ...miss,
@@ -770,6 +903,7 @@ export class BiorxivFullTextService {
     source: URL,
     publisher: string,
     doi: string,
+    version: string,
     deadline: CallDeadline,
     ctx: Context,
   ): Promise<FullTextFetchResult | { kind: 'miss'; status?: number } | undefined> {
@@ -821,7 +955,7 @@ export class BiorxivFullTextService {
         },
       );
       if (!data) return;
-      const article = extractJats(data, sourceUrl, doi);
+      const article = extractJats(data, sourceUrl, doi, version, 'publisher');
       return article?.kind === 'article' ? article : undefined;
     } catch (error) {
       ctx.signal.throwIfAborted();
@@ -899,6 +1033,8 @@ export class BiorxivFullTextService {
     }
 
     const page = prepareArticlePage(html, sourceUrl);
+    if (!page)
+      return { kind: 'empty', sourceUrl, detail: 'The HTML page has no readable article body.' };
     const extracted = await htmlExtractor.extract(page.html, {
       url: sourceUrl,
       format: 'markdown',
@@ -907,10 +1043,8 @@ export class BiorxivFullTextService {
     const markdown = extracted.content.trim();
     if (!markdown) {
       return {
-        kind: 'unavailable',
-        reason: 'empty',
-        detail:
-          'The full-text page contained no extractable article text — the preprint may be PDF-only, or the page carries figures without body text.',
+        kind: 'empty',
+        detail: 'The HTML page yielded no extractable article text.',
         sourceUrl,
       };
     }
@@ -922,6 +1056,7 @@ export class BiorxivFullTextService {
       ...(extracted.title && { title: extracted.title }),
       sourceUrl,
       ...(page.omittedTables.length > 0 && { omittedTables: page.omittedTables }),
+      ...(Object.keys(page.largeImages).length && { largeImages: page.largeImages }),
     };
   }
 }

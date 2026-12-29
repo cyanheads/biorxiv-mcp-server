@@ -7,6 +7,7 @@
  */
 
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { httpErrorFromResponse } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CALL_BUDGET_MS,
@@ -804,7 +805,16 @@ describe('parseRetryAfterSeconds', () => {
   it('returns undefined for an unparseable or absent value so callers word it generically', () => {
     expect(parseRetryAfterSeconds('soon')).toBeUndefined();
     expect(parseRetryAfterSeconds(undefined)).toBeUndefined();
-    expect(parseRetryAfterSeconds(94)).toBeUndefined();
+    expect(parseRetryAfterSeconds(1.5)).toBeUndefined();
+    expect(parseRetryAfterSeconds(Number.POSITIVE_INFINITY)).toBeUndefined();
+    expect(parseRetryAfterSeconds(Number.NaN)).toBeUndefined();
+    expect(parseRetryAfterSeconds(-1)).toBeUndefined();
+    expect(parseRetryAfterSeconds(0)).toBeUndefined();
+  });
+
+  it('reads whole seconds on framework errors', () => {
+    expect(parseRetryAfterSeconds(94)).toBe(94);
+    expect(parseRetryAfterSeconds('9'.repeat(500))).toBeUndefined();
   });
 });
 
@@ -913,6 +923,49 @@ describe('retryWithinBudget', () => {
   });
   afterEach(() => vi.useRealTimers());
 
+  it.each([
+    ['4', 4_000],
+    ['Sat, 17 Oct 2026 12:00:04 GMT', 4_000],
+    ['0', 1_000],
+    ['Sat, 17 Oct 2026 11:59:59 GMT', 1_000],
+  ] as const)('paces the next request after HTTP Retry-After %s', async (header, expectedMs) => {
+    const startedAt: number[] = [];
+    const start = Date.now();
+    const { call } = ladder(startCallDeadline(), [
+      async () => {
+        startedAt.push(Date.now() - start);
+        throw await httpErrorFromResponse(
+          new Response(null, {
+            status: 429,
+            headers: { 'Retry-After': header },
+          }),
+        );
+      },
+      async () => {
+        startedAt.push(Date.now() - start);
+        return 'ok';
+      },
+    ]);
+    await vi.runAllTimersAsync();
+    await expect(call).resolves.toBe('ok');
+    expect(startedAt).toEqual([0, expectedMs]);
+  });
+
+  it('retains the numeric wait when the HTTP retry would outlast the budget', async () => {
+    const limited = await httpErrorFromResponse(
+      new Response(null, {
+        status: 429,
+        headers: { 'Retry-After': '4' },
+      }),
+    );
+    const { attempt, call } = ladder((Date.now() + 3_000) as CallDeadline, [
+      () => Promise.reject(limited),
+    ]);
+    const { err } = await settle(call);
+    expect(attempt).toHaveBeenCalledTimes(1);
+    expect(err).toMatchObject({ data: { status: 429, retryAfter: 4 } });
+  });
+
   it('fails before any attempt once the budget is spent, as the call running out of time', async () => {
     const deadline = startCallDeadline();
     vi.advanceTimersByTime(CALL_BUDGET_MS);
@@ -966,6 +1019,20 @@ describe('retryWithinBudget', () => {
     expect(err).toBe(second);
     expect(attempt).toHaveBeenCalledTimes(3);
     expect(elapsedMs).toBe(10_000);
+  });
+
+  it('keeps the later outage when a completed 503 replaces a 429 before expiry', async () => {
+    const outage = new McpError(JsonRpcErrorCode.ServiceUnavailable, 'Status: 503', {
+      status: 503,
+    });
+    const { call } = ladder((Date.now() + 2_000) as CallDeadline, [
+      () => Promise.reject(http429()),
+      () => Promise.reject(outage),
+    ]);
+    expect((await settle(call)).err).toMatchObject({
+      code: JsonRpcErrorCode.Timeout,
+      data: { reason: 'retry_deadline_exceeded', retryAttempts: 2 },
+    });
   });
 
   it('keeps an expiry with no 429 behind it an expiry, whatever the attempts threw', async () => {

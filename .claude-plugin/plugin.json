@@ -19,6 +19,12 @@
       "description": "Optional. Sent in the User-Agent header for polite API access per Cold Spring Harbor Lab guidelines.",
       "default": ""
     },
+    "BIORXIV_SAVE_DIR": {
+      "type": "string",
+      "title": "PDF save folder",
+      "description": "Absolute path to an existing folder. Leave blank to disable local PDF saves.",
+      "default": ""
+    },
     "BIORXIV_CLAMP_LIMITS": {
       "type": "boolean",
       "title": "Clamp count limits",
@@ -33,6 +39,7 @@
       "env": {
         "MCP_TRANSPORT_TYPE": "stdio",
         "BIORXIV_MAILTO": "${user_config.BIORXIV_MAILTO}",
+        "BIORXIV_SAVE_DIR": "${user_config.BIORXIV_SAVE_DIR}",
         "BIORXIV_CLAMP_LIMITS": "${user_config.BIORXIV_CLAMP_LIMITS}"
       }
     }

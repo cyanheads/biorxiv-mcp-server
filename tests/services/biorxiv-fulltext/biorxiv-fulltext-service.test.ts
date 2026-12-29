@@ -197,7 +197,9 @@ describe('BiorxivFullTextService', () => {
   });
 
   it('returns unavailable/empty when extraction yields no text (PDF-only preprint)', async () => {
-    mockFetch.mockResolvedValue(makeHtmlResponse(ARTICLE_HTML));
+    mockFetch
+      .mockResolvedValueOnce(makeHtmlResponse(ARTICLE_HTML))
+      .mockResolvedValueOnce(Response.json({ resultList: { result: [] } }));
     mockExtract.mockResolvedValue({ content: '   \n  ' });
     const result = await service.fetchFullText(
       'biorxiv',
@@ -208,6 +210,7 @@ describe('BiorxivFullTextService', () => {
     );
     expect(result.kind).toBe('unavailable');
     if (result.kind === 'unavailable') expect(result.reason).toBe('empty');
+    expect(mockFetch).toHaveBeenCalledTimes(2);
   });
 
   it('returns unavailable/blocked for a Cloudflare challenge page served with 200', async () => {
@@ -286,7 +289,7 @@ describe('BiorxivFullTextService', () => {
     if (result.kind === 'article') expect(result.title).toBeUndefined();
   });
 
-  it('caches under the v6 key generation, never reading a v1, v2, v3, or v4 entry back', async () => {
+  it('caches under the v7 key generation, never reading a v1, v2, v3, or v4 entry back', async () => {
     mockFetch.mockResolvedValue(makeHtmlResponse(ARTICLE_HTML));
     mockExtract.mockResolvedValue({ content: 'Fresh extraction.' });
     const ctx = tenantCtx();
@@ -310,21 +313,34 @@ describe('BiorxivFullTextService', () => {
     const result = await service.fetchFullText('biorxiv', DOI, '1', startCallDeadline(), ctx);
     expect(result.kind === 'article' && result.markdown).toBe('Fresh extraction.');
     expect(mockFetch).toHaveBeenCalledTimes(1);
-    expect(await ctx.state.get(`fulltext/v6/biorxiv/${DOI}/1`)).toMatchObject({
+    expect(await ctx.state.get(`fulltext/v7/biorxiv/${DOI}/1`)).toMatchObject({
       contentFormat: 'html-markdown',
       markdown: 'Fresh extraction.',
     });
   });
 
-  it('continues serving an HTML extraction cached by a previous release', async () => {
-    const ctx = tenantCtx();
-    const sourceUrl = `https://www.biorxiv.org/content/${DOI}v1.full`;
-    const cached = { markdown: 'Previously extracted Markdown.', sourceUrl };
-    await ctx.state.set(`fulltext/v5/biorxiv/${DOI}/1`, cached);
-    const result = await service.fetchFullText('biorxiv', DOI, '1', startCallDeadline(), ctx);
-    expect(result).toEqual({ ...cached, kind: 'article', contentFormat: 'html-markdown' });
-    expect(mockFetch).not.toHaveBeenCalled();
-  });
+  it.each(['v5', 'v6'])(
+    'bypasses %s extractions that can hold only abstracts',
+    async (generation) => {
+      const ctx = tenantCtx();
+      const sourceUrl = `https://www.biorxiv.org/content/${DOI}v1.full`;
+      const cached = { markdown: 'Previously extracted Markdown.', sourceUrl };
+      await ctx.state.set(
+        `fulltext/${generation}/biorxiv/${DOI}/1`,
+        generation === 'v5' ? cached : { ...cached, contentFormat: 'html-markdown' },
+      );
+      mockFetch.mockResolvedValue(makeHtmlResponse(ARTICLE_HTML));
+      mockExtract.mockResolvedValue({ content: 'Body text.' });
+      const result = await service.fetchFullText('biorxiv', DOI, '1', startCallDeadline(), ctx);
+      expect(result).toEqual({
+        markdown: 'Body text.',
+        sourceUrl,
+        kind: 'article',
+        contentFormat: 'html-markdown',
+      });
+      expect(mockFetch).toHaveBeenCalledOnce();
+    },
+  );
 
   // ── Extraction on Highwire article pages ─────────────────────────────────────
 
@@ -1205,7 +1221,8 @@ describe('BiorxivFullTextService', () => {
       mockExtract.mockResolvedValue({ content: 'Article body.' });
       const cpuMs: number[] = [];
       for (let size = 5_000; size <= 320_000; size *= 2) {
-        const html = page(build(size));
+        // Even the image-only stress shapes must exercise the reshaper after body validation.
+        const html = page(`<p>Article body.</p>${build(size)}`);
         // The least of three runs, so one run slowed by a collection or a
         // loaded machine does not read as growth.
         let best = Number.POSITIVE_INFINITY;
@@ -1409,13 +1426,16 @@ describe('BiorxivFullTextService', () => {
 
     it('does not cache an empty extraction — the next call retries the origin', async () => {
       const ctx = tenantCtx();
+      mockFetch
+        .mockResolvedValueOnce(makeHtmlResponse(ARTICLE_HTML))
+        .mockResolvedValueOnce(Response.json({ resultList: { result: [] } }));
       mockExtract.mockResolvedValueOnce({ content: '  ' });
       const empty = await service.fetchFullText('biorxiv', DOI, '2', startCallDeadline(), ctx);
       expect(empty.kind).toBe('unavailable');
 
       const retried = await service.fetchFullText('biorxiv', DOI, '2', startCallDeadline(), ctx);
       expect(retried.kind).toBe('article');
-      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect(mockFetch).toHaveBeenCalledTimes(3);
     });
 
     it('hits the cache through the real StorageService, which validates the key', async () => {

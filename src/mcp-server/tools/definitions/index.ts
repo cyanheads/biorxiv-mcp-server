@@ -10,6 +10,7 @@ export { biorxivGetPublishedVersionTool } from './biorxiv-get-published-version.
 export { biorxivListCategoriesTool } from './biorxiv-list-categories.tool.js';
 export { biorxivListPublishedVersionsTool } from './biorxiv-list-published-versions.tool.js';
 export { biorxivListRecentTool } from './biorxiv-list-recent.tool.js';
+export { biorxivSavePreprintTool } from './biorxiv-save-preprint.tool.js';
 export { biorxivSearchPreprintsTool } from './biorxiv-search-preprints.tool.js';
 
 import { biorxivGetFulltextTool } from './biorxiv-get-fulltext.tool.js';
@@ -18,6 +19,7 @@ import { biorxivGetPublishedVersionTool } from './biorxiv-get-published-version.
 import { biorxivListCategoriesTool } from './biorxiv-list-categories.tool.js';
 import { biorxivListPublishedVersionsTool } from './biorxiv-list-published-versions.tool.js';
 import { biorxivListRecentTool } from './biorxiv-list-recent.tool.js';
+import { biorxivSavePreprintTool } from './biorxiv-save-preprint.tool.js';
 import { biorxivSearchPreprintsTool } from './biorxiv-search-preprints.tool.js';
 
 export const allToolDefinitions = [
@@ -28,4 +30,5 @@ export const allToolDefinitions = [
   biorxivListPublishedVersionsTool,
   biorxivSearchPreprintsTool,
   biorxivGetFulltextTool,
+  biorxivSavePreprintTool,
 ] as const;

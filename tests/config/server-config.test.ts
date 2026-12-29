@@ -55,6 +55,18 @@ describe('web base URLs', () => {
   });
 });
 
+describe('local PDF folder', () => {
+  it.each(['', ' ', mcpbPlaceholder('BIORXIV_SAVE_DIR')])('treats %j as unset', (value) => {
+    vi.stubEnv('BIORXIV_SAVE_DIR', value);
+    expect(getServerConfig().saveDir).toBeUndefined();
+  });
+
+  it('reads an operator path with spaces', () => {
+    vi.stubEnv('BIORXIV_SAVE_DIR', '/home/me/Research PDFs');
+    expect(getServerConfig().saveDir).toBe('/home/me/Research PDFs');
+  });
+});
+
 describe('mailto', () => {
   it('falls back to undefined when MCPB leaves the placeholder unsubstituted', () => {
     vi.stubEnv('BIORXIV_MAILTO', mcpbPlaceholder('BIORXIV_MAILTO'));

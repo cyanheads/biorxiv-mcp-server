@@ -64,6 +64,8 @@ vi.mock('@/config/server-config.js', () => ({
   getServerConfig: () => ({
     mailto: 'test@example.com',
     apiBaseUrl: 'https://api.biorxiv.org',
+    biorxivWebBaseUrl: 'https://www.biorxiv.org',
+    medrxivWebBaseUrl: 'https://www.medrxiv.org',
     europePmcBaseUrl: 'https://www.ebi.ac.uk/europepmc/webservices/rest',
   }),
 }));

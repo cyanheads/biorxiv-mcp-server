@@ -2,8 +2,8 @@
 
 **Server:** biorxiv-mcp-server
 **Version:** 0.6.3
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
 **MCP SDK:** `@modelcontextprotocol/server` 2.6.0 (resolved transitively)
 **Zod:** ^4.6.7
 
@@ -202,12 +202,18 @@ src/
                                         #   retryWithinBudget, firstHit, CALL_BUDGET_MS, SERVER_VERSION)
     resolve-early-doi.ts                # Resolve dated URLs by HEAD, separating ambiguity from transient failures
     article-xml.ts                      # Bounded JATS extraction and Europe PMC revision checks
+    resolve-revision.ts                 # Resolve DOI, publisher and revision for reading and saving
+    download-pdf.ts                     # Same-publisher PDF download and numbered revision URLs
+    read-bounded-response.ts            # Byte-limited publisher responses
     upstream-text-tables.ts             # Closed tables normalizeUpstreamText reads: Highwire placeholders, section headings
     biorxiv/
       biorxiv-service.ts                # BiorxivApiService — details, funder, pubs, publisher endpoints
       types.ts                          # Domain types (Preprint, PublishedVersion, …)
     biorxiv-fulltext/
-      biorxiv-fulltext-service.ts       # Publisher HTML, publisher JATS or matching Europe PMC XML, cached per version
+      biorxiv-fulltext-service.ts       # Publisher HTML, matching XML or PDF, cached per revision
+      page-figures.ts                   # Figure attachment and status for the requested Markdown chunk
+      pdf-worker.ts                     # Deadline and cancellation for PDF extraction
+      pdf-entry.ts                      # Worker entry point for PDF text and images
     europe-pmc/
       europe-pmc-service.ts             # EuropePmcService — preprint search, abstracts and full-text XML
       normalize-author.ts               # normalizeAuthor — citation-form author → AUTH: phrase
@@ -221,6 +227,7 @@ src/
       biorxiv-get-published-version.tool.ts
       biorxiv-list-published-versions.tool.ts
       biorxiv-get-fulltext.tool.ts
+      biorxiv-save-preprint.tool.ts
       biorxiv-list-categories.tool.ts
     tools/utils/
       limit-clamp.ts                    # limitSchema / clampLimit — a capped `limit`, served as the cap or rejected per BIORXIV_CLAMP_LIMITS
@@ -245,7 +252,8 @@ src/
 - **Category spelling:** the listing API filters only on lowercase with `/`, `_`, and `-` read as a space (`hiv aids`), and answers anything else with its unfiltered listing, echoing `messages[0].category: "all"`. `BiorxivApiService` owns the spelling and flags `categoryIgnored`; never present a flagged page as filtered. Local invalid categories can suggest up to three names from the effective taxonomy. Suggestions never change the requested category.
 - **Funder data:** `/funder` listing rows report `funders` in upstream order with `name`, optional bare `rorId`, and optional `award`. Omit missing or invalid IDs and placeholder awards, and keep the existing deduplicated `awards` strings unsplit. `/details` historically misattributed funder names and IDs, so only `/funder` rows expose those fields. `normalizeRorId()` strips the URL form and validates the checksum before sending the bare filter ID as a path segment. Funder filtering targets bioRxiv only. An unknown ID answers `funder value not found` (`funderNotFound`); a known ID with no rows answers `no posts found`.
 - **`/details` record fields:** title, authors, and date are per-revision, but `abstract` is the latest revision's, repeated on every revision — `getDetails()` returns revisions in ascending version order and keeps it on the last, so `revisions.at(-1)` is the latest wherever it is read, and a listing row's abstract is its preprint's latest. Record `server` is the queried server in lowercase (`normalizeRevision()`), never upstream's `"bioRxiv"`, so it round-trips into any `server` input.
-- **Server parameter:** `"biorxiv" | "medrxiv" | "both"`. Default to `"both"`, including for DOI-resolution tools — both servers issue `10.1101/` DOIs, so the DOI never identifies the server and a single-server default silently misses records held by the other. Fan out via `Promise.allSettled` when `"both"` and name the answering server in the output — except a lookup for one DOI that one server's answer settles (each DOI in `biorxiv_get_preprint`, `biorxiv_get_fulltext` resolution, `biorxiv_get_published_version`'s crosswalk and `/details` steps, `biorxiv_search_preprints` enrichment of a DOI with neither preprint prefix): it runs through `firstHit()`, which ends the moment the server holding the DOI answers and aborts the other leg, so a stalled server that does not hold it never spends the call's budget.
+- **Server parameter:** `"biorxiv" | "medrxiv" | "both"`. Default to `"both"`, including for DOI-resolution tools — both servers issue `10.1101/` DOIs, so the DOI never identifies the server and a single-server default silently misses records held by the other. Fan out via `Promise.allSettled` when `"both"` and name the answering server in the output — except a lookup for one DOI that one server's answer settles (each DOI in `biorxiv_get_preprint`, resolution for `biorxiv_get_fulltext` and `biorxiv_save_preprint`, `biorxiv_get_published_version`'s crosswalk and `/details` steps, `biorxiv_search_preprints` enrichment of a DOI with neither preprint prefix): it runs through `firstHit()`, which ends the moment the server holding the DOI answers and aborts the other leg, so a stalled server that does not hold it never spends the call's budget.
+- **Article reads and saves.** Resolve the DOI and revision once with `resolveRevision()`. Use a confirmed numbered revision for PDF links and downloads. Keep `biorxiv_save_preprint` disabled unless stdio has an existing absolute `BIORXIV_SAVE_DIR`. The caller chooses only a filename. A successful write must never replace another file.
 - **Pagination:** integer `cursor` row offset. The API fixes its page (30 rows on `/details` and `/funder` listings, from any offset; 100 on `/pubs`) and takes no size parameter, so no `limit` is ever sent upstream. Both listings slice their page locally with `limit` and continue at `nextCursor` (cursor plus rows served): `biorxiv_list_recent` default 30, cap 30; `biorxiv_list_published_versions` default 25, cap 100. A `limit` above a cap goes through `limitSchema`/`clampLimit` (`src/mcp-server/tools/utils/limit-clamp.ts`): served as the cap with a notice, or rejected when `BIORXIV_CLAMP_LIMITS=false`.
 - **Two-server pagination:** when `server="both"`, surface per-server state: `{ biorxiv: { cursor, total }, medrxiv: { cursor, total } }`. A merged cursor is ambiguous. A server whose cursor overshot is flagged `exhausted`: the posting-date listing reports `total: 0` there, and the publication-date listing reports no total at all, so its exhausted entry carries none.
 - **EuropePMC enrichment:** `biorxiv_search_preprints` uses EuropePMC for relevance then enriches matching DOIs via the details endpoint. Enrichment routes based on `input.server` — when explicit ("biorxiv" or "medrxiv"), always use that server. The `10.1101/` and `10.64898/` prefixes are a hint only within `server="both"` to try bioRxiv first, then medRxiv when bioRxiv answers empty, never a reliable discriminator (both servers issue them). The ranked search stays `resulttype=lite`, which never carries an abstract; records that fall back to EuropePMC metadata get theirs from DOI-keyed `resultType=core` queries (`getAbstracts`, a form-urlencoded POST to `searchPOST`), made only when abstracts are requested: one for the `not_attempted` records, started beside enrichment since it depends on none of it, and one after enrichment for the records whose enrichment failed (0–2 requests a call, each degrading on its own). One call reads up to 400 ranked results (`limit` cap) but enriches only the first 100; the rest are marked `enrichment_error: "not_attempted"` and keep their EuropePMC metadata. A failed lookup is a notice, never a failed search.

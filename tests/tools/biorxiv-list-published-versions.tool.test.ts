@@ -152,10 +152,24 @@ describe('biorxivListPublishedVersionsTool', () => {
     expect(() => listTool.input.parse({ ...WEEK, cursor: -100 })).toThrow();
   });
 
+  it('passes trimmed publication dates to the API after argument repair', async () => {
+    const { result } = await call({
+      server: 'biorxiv',
+      start_date: ' 2026-09-01',
+      end_date: ' 2026-09-07 ',
+    });
+    expect(result.isError).toBeFalsy();
+    expect(mockGetPublishedListing.mock.calls[0]?.slice(0, 3)).toEqual([
+      'biorxiv',
+      '2026-09-01',
+      '2026-09-07',
+    ]);
+  });
+
   // Upstream answers each of these with HTTP 200 and an empty page, which would
   // read as "nothing was published", so none of them may reach it.
   describe.each(['start_date', 'end_date'] as const)('a malformed %s', (bound) => {
-    it.each(['2026-9-1', 'abc', '', '   ', ' 2026-09-01', '2026-09-01T00:00:00Z', '09/01/2026'])(
+    it.each(['2026-9-1', 'abc', '', '   ', ' 2026-09-1', '2026-09-01T00:00:00Z', '09/01/2026'])(
       'rejects %j at the schema as -32602 naming the field, before any upstream call',
       async (value) => {
         const { result } = await call({ server: 'biorxiv', [bound]: value });

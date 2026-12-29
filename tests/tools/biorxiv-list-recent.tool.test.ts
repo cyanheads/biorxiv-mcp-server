@@ -165,10 +165,24 @@ describe('biorxivListRecentTool', () => {
     });
   });
 
+  it('passes trimmed posting dates to the API after argument repair', async () => {
+    const result = await runToolContract(biorxivListRecentTool, {
+      start_date: ' 2024-01-01',
+      end_date: ' 2024-01-31 ',
+      server: 'biorxiv',
+    });
+    expect(result.isError).toBeFalsy();
+    expect(mockGetListing.mock.calls[0]?.slice(0, 3)).toEqual([
+      'biorxiv',
+      '2024-01-01',
+      '2024-01-31',
+    ]);
+  });
+
   // A malformed date fails at the schema, as on biorxiv_search_preprints and
   // biorxiv_list_published_versions; invalid_date_range keeps calendar and order.
   describe.each(['start_date', 'end_date'] as const)('a malformed %s', (bound) => {
-    it.each(['2025-3-4', '7d', 'not-a-date', '', ' 2024-01-01', '2024-01-01T00:00:00Z'])(
+    it.each(['2025-3-4', '7d', 'not-a-date', '', ' 2024-01-1', '2024-01-01T00:00:00Z'])(
       'rejects %j at the schema as -32602 naming the field, before any upstream call',
       async (value) => {
         const result = await runToolContract(

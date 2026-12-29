@@ -1,6 +1,6 @@
 # biorxiv-mcp-server - Directory Structure
 
-Generated on: 2026-12-21 04:15:32
+Generated on: 2026-12-29 04:11:54
 
 ```text
 biorxiv-mcp-server/
@@ -138,7 +138,6 @@ biorxiv-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   ├── split-changelog.ts
 │   └── tree.ts
@@ -161,6 +160,7 @@ biorxiv-mcp-server/
 │   │       │   ├── biorxiv-list-categories.tool.ts
 │   │       │   ├── biorxiv-list-published-versions.tool.ts
 │   │       │   ├── biorxiv-list-recent.tool.ts
+│   │       │   ├── biorxiv-save-preprint.tool.ts
 │   │       │   ├── biorxiv-search-preprints.tool.ts
 │   │       │   └── index.ts
 │   │       └── utils/
@@ -171,14 +171,20 @@ biorxiv-mcp-server/
 │   │   │   ├── biorxiv-service.ts
 │   │   │   └── types.ts
 │   │   ├── biorxiv-fulltext/
-│   │   │   └── biorxiv-fulltext-service.ts
+│   │   │   ├── biorxiv-fulltext-service.ts
+│   │   │   ├── page-figures.ts
+│   │   │   ├── pdf-entry.ts
+│   │   │   └── pdf-worker.ts
 │   │   ├── europe-pmc/
 │   │   │   ├── europe-pmc-service.ts
 │   │   │   ├── normalize-author.ts
 │   │   │   ├── query-syntax-hint.ts
 │   │   │   └── types.ts
 │   │   ├── article-xml.ts
+│   │   ├── download-pdf.ts
+│   │   ├── read-bounded-response.ts
 │   │   ├── resolve-early-doi.ts
+│   │   ├── resolve-revision.ts
 │   │   ├── shared.ts
 │   │   └── upstream-text-tables.ts
 │   └── index.ts
@@ -201,6 +207,7 @@ biorxiv-mcp-server/
 │   │   ├── call-budget.ts
 │   │   ├── highwire-fixtures.ts
 │   │   ├── markdown-fixtures.ts
+│   │   ├── pdf-fixture.ts
 │   │   ├── pubs-fixtures.ts
 │   │   ├── rate-limit.ts
 │   │   └── rejection.ts
@@ -218,11 +225,15 @@ biorxiv-mcp-server/
 │   │   │   ├── europe-pmc-service.test.ts
 │   │   │   ├── normalize-author.test.ts
 │   │   │   └── query-syntax-hint.test.ts
+│   │   ├── download-pdf.test.ts
+│   │   ├── resolve-revision.test.ts
 │   │   └── shared.test.ts
 │   └── tools/
 │       ├── utils/
 │       │   ├── limit-clamp.test.ts
 │       │   └── server-failure.test.ts
+│       ├── biorxiv-get-fulltext.figures.test.ts
+│       ├── biorxiv-get-fulltext.pdf.test.ts
 │       ├── biorxiv-get-fulltext.tool.test.ts
 │       ├── biorxiv-get-fulltext.word-count.test.ts
 │       ├── biorxiv-get-preprint.tool.test.ts
@@ -233,6 +244,7 @@ biorxiv-mcp-server/
 │       ├── biorxiv-list-recent.category.test.ts
 │       ├── biorxiv-list-recent.funder.test.ts
 │       ├── biorxiv-list-recent.tool.test.ts
+│       ├── biorxiv-save-preprint.tool.test.ts
 │       ├── biorxiv-search-preprints.empty-body.test.ts
 │       ├── biorxiv-search-preprints.fallback-abstract.test.ts
 │       ├── biorxiv-search-preprints.rate-limit.test.ts

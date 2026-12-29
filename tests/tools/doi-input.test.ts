@@ -108,6 +108,7 @@ describe('DOI input — bare DOIs already accepted reach the service unchanged',
         expect.any(Number),
         expect.anything(),
         undefined,
+        true,
       );
       expect(result.doi).toBe(doi);
       expect(result.version).toBe('2');
@@ -255,6 +256,7 @@ describe('biorxiv_get_fulltext — requested version', () => {
       expect.any(Number),
       expect.anything(),
       undefined,
+      true,
     );
   });
 
@@ -274,6 +276,7 @@ describe('biorxiv_get_fulltext — requested version', () => {
       expect.any(Number),
       expect.anything(),
       undefined,
+      true,
     );
     expect(result).toMatchObject({ doi: BARE, version: '2' });
     expect(result.sourceUrl).toContain(`${BARE}v2.full`);
@@ -294,6 +297,7 @@ describe('biorxiv_get_fulltext — requested version', () => {
       expect.any(Number),
       expect.anything(),
       undefined,
+      true,
     );
   });
 
@@ -373,6 +377,7 @@ describe('biorxiv_get_fulltext — requested version', () => {
         expect.any(Number),
         expect.anything(),
         undefined,
+        true,
       );
     },
   );

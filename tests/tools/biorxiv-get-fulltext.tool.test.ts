@@ -92,6 +92,7 @@ describe('biorxivGetFulltextTool', () => {
       expect.any(Number),
       expect.anything(),
       undefined,
+      true,
     );
   });
 
@@ -132,6 +133,7 @@ describe('biorxivGetFulltextTool', () => {
       expect.any(Number),
       expect.anything(),
       undefined,
+      true,
     );
   });
 
@@ -152,6 +154,7 @@ describe('biorxivGetFulltextTool', () => {
       expect.any(Number),
       expect.anything(),
       undefined,
+      true,
     );
   });
 
@@ -189,6 +192,7 @@ describe('biorxivGetFulltextTool', () => {
       expect.any(Number),
       expect.anything(),
       undefined,
+      true,
     );
   });
 
@@ -310,6 +314,7 @@ describe('biorxivGetFulltextTool', () => {
       expect.any(Number),
       expect.anything(),
       undefined,
+      false,
     );
   });
 
@@ -810,6 +815,7 @@ describe('biorxivGetFulltextTool', () => {
           expect.any(Number),
           expect.anything(),
           undefined,
+          true,
         );
       },
     );

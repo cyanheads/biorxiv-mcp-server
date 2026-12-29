@@ -1,7 +1,7 @@
 /**
  * @fileoverview Server-specific configuration for biorxiv-mcp-server. Parses
  * domain env vars (BIORXIV_MAILTO, BIORXIV_API_BASE_URL, EUROPEPMC_API_BASE_URL,
- * BIORXIV_WEB_BASE_URL, MEDRXIV_WEB_BASE_URL, BIORXIV_CLAMP_LIMITS) separately
+ * BIORXIV_WEB_BASE_URL, MEDRXIV_WEB_BASE_URL, BIORXIV_SAVE_DIR, BIORXIV_CLAMP_LIMITS) separately
  * from the framework's core config. Lazy-parsed on first access. `parseEnvConfig`
  * reads an empty value or an unsubstituted MCPB `${user_config.X}` placeholder as
  * unset, so a blank optional field falls through to its default.
@@ -28,15 +28,15 @@ const ServerConfigSchema = z.object({
   biorxivWebBaseUrl: z
     .url()
     .default('https://www.biorxiv.org')
-    .describe(
-      'bioRxiv website base URL for article HTML, dated link resolution, and publisher XML links',
-    ),
+    .describe('bioRxiv website base URL for article HTML, XML, dated links, PDFs and figures'),
   medrxivWebBaseUrl: z
     .url()
     .default('https://www.medrxiv.org')
-    .describe(
-      'medRxiv website base URL for article HTML, dated link resolution, and publisher XML links',
-    ),
+    .describe('medRxiv website base URL for article HTML, XML, dated links, PDFs and figures'),
+  saveDir: z
+    .string()
+    .optional()
+    .describe('Existing absolute directory for local PDF saves over stdio'),
   clampLimits: z
     .stringbool()
     .default(true)
@@ -56,6 +56,7 @@ export function getServerConfig(): ServerConfig {
     europePmcBaseUrl: 'EUROPEPMC_API_BASE_URL',
     biorxivWebBaseUrl: 'BIORXIV_WEB_BASE_URL',
     medrxivWebBaseUrl: 'MEDRXIV_WEB_BASE_URL',
+    saveDir: 'BIORXIV_SAVE_DIR',
     clampLimits: 'BIORXIV_CLAMP_LIMITS',
   });
   return _config;

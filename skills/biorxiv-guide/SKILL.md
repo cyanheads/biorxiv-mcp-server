@@ -1,10 +1,10 @@
 ---
 name: biorxiv-guide
-description: Search syntax, identifier origins, and counting gates for the biorxiv_* tools over bioRxiv and medRxiv preprints. Use when finding preprints by topic, author, or date window; counting what a category, funder, or journal took up; tracing a preprint to its journal article or back; or reading a preprint's full text or an earlier revision.
+description: Search and count bioRxiv and medRxiv preprints, trace journal publication, compare revisions, interpret figure and table coverage, or save a revision’s PDF locally.
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.4"
+  version: "1.5"
 ---
 
 ## Scope
@@ -17,7 +17,7 @@ No citation counts and no journal-article content beyond the crosswalk record. P
 
 - **DOI prefix is an era, not a server.** `10.1101/` is the older prefix and `10.64898/` the newer; bioRxiv and medRxiv both issue both, and a preprint keeps its DOI through every revision (`10.1101/2025.11.24.690249` was revised as v2 under `10.1101/` long after new submissions moved to `10.64898/`). Leave `server` at `"both"` for DOI lookups; the response names the server that holds it.
 - **The date inside a DOI is the submission date, not the posting date.** `10.1101/2024.01.03.573434` was posted 2024-01-04; `10.1101/2025.05.22.653117` on 2025-05-27. Read `date` (or `preprintDate` on crosswalk rows) for when a preprint appeared. Older bioRxiv DOIs are plain serials with no date (`10.1101/049882`).
-- **Early publisher links.** The three DOI tools accept dated article and PDF links. If the publisher cannot identify a single revision, use a link containing the DOI and revision. A posting date alone cannot identify the PDF you read.
+- **Early publisher links.** The DOI tools accept dated article and PDF links. If the publisher cannot identify a single revision, use a link containing the DOI and revision. A posting date alone cannot identify the PDF you read.
 - **Versions.** Each revision has its own title, authors, and date; `biorxiv_get_preprint` lists them. Only the latest revision carries an abstract — the API keeps one per preprint. An earlier revision's own abstract and text come from `biorxiv_get_fulltext` with `version`: `10.1101/049882` v1 opens with a different abstract than the one `biorxiv_get_preprint` returns.
 - **Category strings** come from `biorxiv_list_categories` or from a record's `category` or `preprintCategory` field. Record values are trimmed and lowercased. Blank values are omitted. A local `invalid_category` error can suggest close matches from the effective taxonomy.
 - **Funder** is a ROR ID (`https://ror.org/<id>`), looked up by name at ror.org. A Crossref Funder Registry ID (`100000002`) is not one and is rejected before any request.
@@ -66,6 +66,10 @@ No citation counts and no journal-article content beyond the crosswalk record. P
 - medRxiv, or a journal named in words: list without `publisher` on the one server and match `publishedJournal`, which those rows carry.
 - Deduplicate on `preprintDoi` before counting.
 
-**Read a preprint.** To compare the original with the latest revision, call `biorxiv_get_fulltext` with `version: 1` and again with the bare DOI. Keep the returned `version` fixed while paging. Every chunk reports `totalChars`. At `offset: 0`, a `limit` of at least that size retrieves the whole text in one call. Look for `##` headings to locate top-level sections and `###` for subsections.
+**Compare revisions.** Call `biorxiv_get_fulltext` with `version: 1` and again with the bare DOI. Keep `version` fixed when paging. Add `length` to `offset` for the next chunk. To read just the text and links, send `includeImages: false` on each call. To request the whole extraction at once, set `offset: 0` and `limit` to the returned `totalChars`. In HTML, look for `##` and `###` headings to locate sections and subsections.
 
-Check `sourceUrl` and `contentFormat` before comparing tables. For caption-only HTML tables, `omittedTables` links to their cells. JATS includes readable cells and marks unavailable tables in the Markdown. After an HTML refusal the tool tries publisher JATS, then a Europe PMC copy only if the XML identifies the same DOI and revision. For `provider: "europepmc"`, cite the returned source and check `license` when present. A copy of another revision cannot stand in for the one you requested.
+When the HTML is blocked by a challenge or HTTP 403, or lacks a readable body, the server tries the revision’s publisher JATS, then Europe PMC XML with the same DOI and explicit revision, then the confirmed revision’s PDF. Check `sourceUrl` and `contentFormat` before comparing tables. For caption-only HTML tables, `omittedTables` links to their cells. JATS includes readable cells and marks unavailable tables in the Markdown. For `provider: "europepmc"`, cite the returned source and check `license` when present. A copy of another revision cannot stand in for the one you requested.
+
+If a figure link spans chunks, look for the image on the page where the link ends. Check `figures[].status` before describing a plot. A link or caption alone gives no evidence about its plotted values. On `pdf-markdown`, check `pdfNotice` for clipping before treating the last chunk as the end of the paper. Page layout can change the inferred headings, reading order and table structure.
+
+**Keep the original PDF.** Get the numbered revision’s `pdfUrl` from `biorxiv_get_preprint`. The link identifies the requested revision even when the publisher refuses a download. If `biorxiv_save_preprint` is listed, pass that same DOI and version to save a local copy. The operator sets the destination folder with `BIORXIV_SAVE_DIR` before starting the stdio server. Supply just a filename if you need a different name. If it is taken, choose another or check the existing copy.

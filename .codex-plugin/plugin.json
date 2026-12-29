@@ -15,10 +15,10 @@
   "interface": {
     "displayName": "biorxiv-mcp-server",
     "shortDescription": "Search and retrieve bioRxiv and medRxiv preprints by DOI, date, or keyword.",
-    "longDescription": "Search and retrieve bioRxiv and medRxiv preprints — by DOI, date interval, or keyword — via MCP. Powered by the bioRxiv API and EuropePMC for full-text search.",
+    "longDescription": "Search bioRxiv and medRxiv by keyword, author or date. Read a revision with its figures, look up its journal publication or save its PDF to a configured local folder.",
     "developerName": "cyanheads",
     "category": "research",
-    "capabilities": ["Read"],
+    "capabilities": ["Read", "Write"],
     "websiteURL": "https://github.com/cyanheads/biorxiv-mcp-server",
     "defaultPrompt": []
   }

@@ -584,7 +584,8 @@ export function escapeMarkdown(text: string): string {
 }
 
 /**
- * Reads a `Retry-After` header value as a wait in whole seconds. RFC 9110 §10.2.3
+ * Reads the framework's whole seconds or a raw `Retry-After` header from a
+ * manual publisher HEAD response. RFC 9110 §10.2.3
  * allows either delta-seconds or an HTTP-date; the date form is converted to a
  * wait from now. Returns undefined for an absent, malformed, or unparseable
  * value, and for a wait of zero or less (`0`, an HTTP-date already past): a
@@ -597,6 +598,7 @@ export function escapeMarkdown(text: string): string {
  * EuropePMC each surface the same header and must read it identically.
  */
 export function parseRetryAfterSeconds(raw: unknown): number | undefined {
+  if (typeof raw === 'number') return Number.isSafeInteger(raw) && raw > 0 ? raw : undefined;
   if (typeof raw !== 'string') return;
   const trimmed = raw.trim();
   let seconds: number;
@@ -605,9 +607,9 @@ export function parseRetryAfterSeconds(raw: unknown): number | undefined {
   } else {
     const dateMs = Date.parse(trimmed);
     if (Number.isNaN(dateMs)) return;
-    seconds = Math.round((dateMs - Date.now()) / 1000);
+    seconds = Math.ceil((dateMs - Date.now()) / 1000);
   }
-  return seconds > 0 ? seconds : undefined;
+  return Number.isSafeInteger(seconds) && seconds > 0 ? seconds : undefined;
 }
 
 /**
@@ -759,7 +761,7 @@ function withoutUnusableRetryAfter(err: McpError): McpError {
  * `withRetry` without the header, so the ladder paces it with the exponential
  * backoff a header-less 429 takes rather than re-sending at once.
  *
- * The ladder remembers the last HTTP 429 an attempt received. When the budget
+ * The ladder remembers a 429 until a newer attempt completes. When the budget
  * then runs out — in the backoff after it, or by cutting a later attempt
  * short — `withRetry` rejects with a `Timeout`
  * (`reason: 'retry_deadline_exceeded'`) whose `cause` is only the last
@@ -782,7 +784,11 @@ export async function retryWithinBudget<T>(
         try {
           return await attempt(a);
         } catch (err) {
-          if (!isHttp429(err)) throw err;
+          if (!isHttp429(err)) {
+            // A deadline that cut off an attempt supplied no newer answer.
+            if (!a.signal.aborted) lastRateLimit = undefined;
+            throw err;
+          }
           lastRateLimit = err;
           throw withoutUnusableRetryAfter(err);
         }

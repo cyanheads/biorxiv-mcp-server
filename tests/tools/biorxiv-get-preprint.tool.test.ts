@@ -54,6 +54,57 @@ describe('biorxivGetPreprintTool', () => {
 
   // ── Happy path ──────────────────────────────────────────────────────────────
 
+  it.each([REVISION.doi, 'https://www.biorxiv.org/content/10.1101/2024.01.15.575123v1.full.pdf'])(
+    'accepts a single reference as doi through argument repair (%s)',
+    async (doi) => {
+      const result = await runToolContract(biorxivGetPreprintTool, {
+        doi,
+        server: ' BIORXIV ',
+      } as never);
+      expect(result.structuredContent).toMatchObject({
+        preprints: [{ doi: REVISION.doi, revisions: [REVISION] }],
+        failed: [],
+        unprocessed: [],
+      });
+      expect(result.content[0]).toMatchObject({ text: expect.stringContaining(REVISION.doi) });
+      expect(mockGetDetails).toHaveBeenCalledTimes(1);
+      expect(mockGetDetails.mock.calls[0]?.slice(0, 2)).toEqual([REVISION.doi, 'biorxiv']);
+    },
+  );
+
+  it('rejects doi beside dois before the lookup', async () => {
+    const result = await runToolContract(biorxivGetPreprintTool, {
+      doi: REVISION.doi,
+      dois: [REVISION.doi],
+    } as never);
+    expect(result.structuredContent).toMatchObject({ error: { code: -32602 } });
+    expect(envelopeHint(result)).toContain('doi is an alias of dois');
+    expect(mockGetDetails).not.toHaveBeenCalled();
+  });
+
+  it('links every numbered revision and omits the PDF for unnumbered metadata', async () => {
+    const doi = '10.64898/2026.05.12.724527';
+    const sparse = { doi, server: 'medrxiv' };
+    mockGetDetails.mockResolvedValue([
+      sparse,
+      { ...sparse, version: '1' },
+      { ...sparse, version: '2' },
+    ]);
+    const result = await runToolContract(biorxivGetPreprintTool, {
+      dois: [doi],
+      server: 'medrxiv',
+    });
+    const revisions = biorxivGetPreprintTool.output.parse(result.structuredContent).preprints[0]
+      ?.revisions;
+    expect(revisions?.[0]).toEqual(sparse);
+    for (const index of [1, 2]) {
+      const url = `https://www.medrxiv.org/content/${doi}v${index}.full.pdf`;
+      expect(revisions?.[index]).toHaveProperty('pdfUrl', url);
+      expect(result.content[0]).toMatchObject({ text: expect.stringContaining(url) });
+    }
+    expect(mockGetDetails).toHaveBeenCalledOnce();
+  });
+
   it('returns revisions for a valid DOI', async () => {
     const ctx = createMockContext({ errors: biorxivGetPreprintTool.errors });
     const input = biorxivGetPreprintTool.input.parse({
@@ -630,7 +681,14 @@ describe('biorxivGetPreprintTool', () => {
       Promise.resolve(server === 'biorxiv' ? [{ doi, version: '1', server: 'biorxiv' }] : []);
     const entry = (doi: string) => ({
       doi,
-      revisions: [{ doi, version: '1', server: 'biorxiv' }],
+      revisions: [
+        {
+          doi,
+          version: '1',
+          server: 'biorxiv',
+          pdfUrl: `https://www.biorxiv.org/content/${doi}v1.full.pdf`,
+        },
+      ],
     });
     /** Every lookup made, as `server:doi`, sorted. */
     const lookups = () =>
@@ -1108,6 +1166,9 @@ describe('biorxivGetPreprintTool', () => {
     ] as const;
     /** The revisions `server` holds for `doi`. */
     const held = (doi: string, server: string) => [{ doi, version: '1', server }];
+    const linked = (doi: string, server: string) => [
+      { doi, version: '1', server, pdfUrl: `https://www.${server}.org/content/${doi}v1.full.pdf` },
+    ];
     /** A stubbed lookup that rejects with `error` once `ms` of (fake) time has passed. */
     const failAfter = (ms: number, error: unknown) =>
       new Promise<never>((_resolve, reject) => setTimeout(() => reject(error), ms));
@@ -1201,7 +1262,7 @@ describe('biorxivGetPreprintTool', () => {
 
         expect(elapsedMs).toBe(1_000);
         expect(value).toEqual({
-          preprints: [{ doi: A, revisions: held(A, holder) }],
+          preprints: [{ doi: A, revisions: linked(A, holder) }],
           failed: [],
           unprocessed: [],
         });
@@ -1241,9 +1302,9 @@ describe('biorxivGetPreprintTool', () => {
       expect(result.isError).toBeFalsy();
       expect(result.structuredContent).toEqual({
         preprints: [
-          { doi: A, revisions: held(A, 'biorxiv') },
-          { doi: B, revisions: held(B, 'biorxiv') },
-          { doi: C, revisions: held(C, 'medrxiv') },
+          { doi: A, revisions: linked(A, 'biorxiv') },
+          { doi: B, revisions: linked(B, 'biorxiv') },
+          { doi: C, revisions: linked(C, 'medrxiv') },
         ],
         failed: [],
         unprocessed: [],
@@ -1270,7 +1331,7 @@ describe('biorxivGetPreprintTool', () => {
 
       expect(elapsedMs).toBe(3_000);
       expect(value).toEqual({
-        preprints: [{ doi: A, revisions: held(A, 'biorxiv') }],
+        preprints: [{ doi: A, revisions: linked(A, 'biorxiv') }],
         failed: [],
         unprocessed: [],
       });
@@ -1291,7 +1352,7 @@ describe('biorxivGetPreprintTool', () => {
       expect(elapsedMs).toBe(1_000);
       expect(mockGetDetails).toHaveBeenCalledTimes(1);
       expect(value).toEqual({
-        preprints: [{ doi: A, revisions: held(A, 'medrxiv') }],
+        preprints: [{ doi: A, revisions: linked(A, 'medrxiv') }],
         failed: [],
         unprocessed: [],
       });
@@ -1362,7 +1423,7 @@ describe('biorxivGetPreprintTool', () => {
 
           expect(elapsedMs).toBe(settledAt);
           expect(result.structuredContent).toEqual({
-            preprints: [{ doi: A, revisions: held(A, 'biorxiv') }],
+            preprints: [{ doi: A, revisions: linked(A, 'biorxiv') }],
             failed: [entry],
             unprocessed: [],
           });

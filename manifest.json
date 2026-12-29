@@ -23,6 +23,7 @@
         "MCP_AUTH_MODE": "none",
         "NODE_ENV": "production",
         "BIORXIV_MAILTO": "${user_config.BIORXIV_MAILTO}",
+        "BIORXIV_SAVE_DIR": "${user_config.BIORXIV_SAVE_DIR}",
         "BIORXIV_WEB_BASE_URL": "${user_config.BIORXIV_WEB_BASE_URL}",
         "MEDRXIV_WEB_BASE_URL": "${user_config.MEDRXIV_WEB_BASE_URL}",
         "BIORXIV_CLAMP_LIMITS": "${user_config.BIORXIV_CLAMP_LIMITS}"
@@ -44,16 +45,22 @@
       "required": false,
       "default": ""
     },
+    "BIORXIV_SAVE_DIR": {
+      "title": "PDF save folder",
+      "description": "Absolute path to an existing folder. Leave blank to disable local PDF saves.",
+      "type": "directory",
+      "required": false
+    },
     "BIORXIV_WEB_BASE_URL": {
       "title": "bioRxiv Website Base URL",
-      "description": "Publisher origin for article HTML, dated link resolution, and publisher XML links. Change only to point at a mirror.",
+      "description": "Publisher origin for dated links, HTML, XML, PDFs and figures. Change only to point at a mirror.",
       "type": "string",
       "required": false,
       "default": "https://www.biorxiv.org"
     },
     "MEDRXIV_WEB_BASE_URL": {
       "title": "medRxiv Website Base URL",
-      "description": "Publisher origin for article HTML, dated link resolution, and publisher XML links. Change only to point at a mirror.",
+      "description": "Publisher origin for dated links, HTML, XML, PDFs and figures. Change only to point at a mirror.",
       "type": "string",
       "required": false,
       "default": "https://www.medrxiv.org"

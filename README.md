@@ -1,13 +1,13 @@
 <div align="center">
   <h1>@cyanheads/biorxiv-mcp-server</h1>
   <p><b>Search and retrieve bioRxiv and medRxiv preprints — by DOI, date interval, or keyword — via MCP. STDIO or Streamable HTTP.</b>
-  <div>7 Tools</div>
+  <div>7 Tools · 1 optional local tool</div>
   </p>
 </div>
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.6.3-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/biorxiv-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/biorxiv-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/biorxiv-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.6.3-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/biorxiv-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/biorxiv-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/biorxiv-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -29,28 +29,30 @@
 
 ## Overview
 
-bioRxiv and medRxiv preprints, metadata and full text. Search by keyword and author, browse a date interval (optionally by subject), fetch any preprint by DOI, and see which preprints went on to journal publication.
+Search bioRxiv and medRxiv by keyword, author or posting date. Read a particular revision with its figures, check whether a journal published it, or save the publisher PDF to a local folder over stdio.
 
 ### Tools
 
 | Tool | Description |
 |:---|:---|
-| `biorxiv_get_preprint` | Fetch full metadata, abstract, revision history, and journal crosswalk for one or more preprints by DOI |
+| `biorxiv_get_preprint` | Fetch revision history, the latest abstract, PDF links and the journal DOI for one or more preprints |
 | `biorxiv_list_recent` | List preprints posted or updated within a date interval, with optional server, category, and funder filters |
 | `biorxiv_search_preprints` | Search preprints by keyword and/or author via EuropePMC for relevance ranking, enriched with bioRxiv/medRxiv metadata |
 | `biorxiv_get_published_version` | Resolve a preprint DOI to its journal publication record (journal DOI, name, published date), or a journal article's DOI to the preprint it was posted as |
 | `biorxiv_list_published_versions` | List preprints that appeared as journal articles within a journal publication-date interval, whenever they were posted, optionally from one publisher |
-| `biorxiv_get_fulltext` | Read a preprint revision as Markdown from publisher HTML, publisher JATS XML, or a matching Europe PMC copy |
+| `biorxiv_get_fulltext` | Read a revision as Markdown with available figures from publisher HTML, matching XML or the PDF |
+| `biorxiv_save_preprint` | Save a revision’s PDF in a configured local folder (stdio only) |
 | `biorxiv_list_categories` | List valid subject category strings for bioRxiv and medRxiv |
 
 ## Capability reference
 
 ### `biorxiv_get_preprint` <sub>tool</sub>
 
+- Pass a single reference as `doi` or a list as `dois`. The advertised input is `dois`. With the default argument repairs, `doi` is an alias. Send only one of the two keys
 - Takes DOIs bare or pasted (`https://doi.org/…`, `doi:…`, a `biorxiv.org`/`medrxiv.org` article URL, an article-page suffix such as `.full`, a `vN` or `.vN` revision), scoped to `biorxiv`, `medrxiv`, or `both` (default `both`)
 - Accepts up to 200 entries and processes the first 10 distinct references. Resolved aliases are grouped by DOI, and later references come back in `unprocessed[]` to pass in another call. An unprocessed early URL retains its date and publisher
 - The DOI tools also accept publisher URLs with `/content/{server}/early/YYYY/MM/DD/{id}`, including PDF links. The publisher's redirect identifies the DOI and revision. A verified PDF link can also resolve when the publisher metadata identifies a single possible revision. If the date leaves several revisions possible, pass the article link that includes the DOI and revision
-- Each preprint returns its full revision history in `revisions[]` — title, authors, category, license, `jatsxmlUrl`, `publishedJournalDoi` once accepted, and the `server` it was found on (`biorxiv` or `medrxiv`, ready to pass back as `server`). Funder names are omitted, and `/details` currently sends no awards. The dedicated funder listing in `biorxiv_list_recent` supplies both awards and named funding entries
+- Each preprint returns its full revision history in `revisions[]` — title, authors, category, license, `jatsxmlUrl`, `pdfUrl` for numbered revisions, `publishedJournalDoi` once accepted, and the `server` it was found on (`biorxiv` or `medrxiv`, ready to pass back as `server`). Funder names are omitted, and `/details` currently sends no awards. The dedicated funder listing in `biorxiv_list_recent` supplies both awards and named funding entries
 - The abstract sits on the latest revision only: the upstream API keeps one abstract per preprint. An earlier revision's own abstract is on its article page, through `biorxiv_get_fulltext` with `version`
 - In a partial result, `failed[]` gives each failed reference a `reason` (`not_found`, `invalid_doi_format`, `early_doi_unresolved`, `upstream_unavailable`, `rate_limited`) and a `retryable` flag. An ambiguous dated link is non-retryable. Only a confirmed miss in the selected scope counts as `not_found`
 - After a confirmed miss, an unrecognized suffix on a manuscript-shaped DOI may be identified in the error. The lookup uses the suffix as supplied. Try `server: "both"` for a preprint DOI searched on only one server. If you have a journal article DOI outside the known preprint prefixes (`10.1101/`, `10.64898/`), try `biorxiv_get_published_version`
@@ -100,13 +102,22 @@ bioRxiv and medRxiv preprints, metadata and full text. Search by keyword and aut
 ### `biorxiv_get_fulltext` <sub>tool</sub>
 
 - Takes a DOI, `server` (default `both`), and an optional `version` (or a `vN` or `.vN` suffix; the two must agree, and a version the preprint lacks raises `version_not_found`). An early publisher article URL selects the revision it resolves to
-- The tool tries HTML first. On HTTP 403 or a recognized challenge it follows the revision's publisher JATS link, if available. If that yields no readable body, the tool checks Europe PMC for XML with the same DOI and an explicit matching revision. A publisher rate limit or transient failure remains retryable
+- The tool tries HTML first. An HTTP 403, a recognized challenge, an abstract-only page or an empty extraction leads to the revision’s publisher JATS link, then to Europe PMC XML with a matching DOI and revision. If those sources have no readable body and the revision is confirmed, the tool tries its PDF
 - Publisher XML rate limits and 5xx errors stop fallback and identify the XML endpoint in `sourceUrl`. An incomplete Europe PMC search is retryable. A refused search reports the status and leaves availability unknown
-- Each chunk identifies the extraction with `contentFormat` (`html-markdown` or `jats-markdown`) and `sourceUrl`. Europe PMC copies also carry `provider: "europepmc"` and, when available, the XML's `license` URL
+- Each chunk names its `sourceUrl` and `contentFormat` (`html-markdown`, `jats-markdown` or `pdf-markdown`). Europe PMC copies carry `provider: "europepmc"` and the XML’s `license` URL when available. PDF pages carry a `pdfNotice` about layout and any `truncated-input` warning. PDF downloads are bounded at 64 MiB and extraction at 300 pages
 - In HTML, caption-only tables keep their captions and `omittedTables` points to their cell values. JATS renders available cells and marks unreadable tables in the Markdown
-- Pages via `offset`/`limit` characters (default 20,000), reporting `totalChars`, `remainingChars`, `hasMore`, and `wordCount`; PDF-only preprints and blocked pages without readable JATS raise `fulltext_unavailable`, routing to `biorxiv_get_preprint`
-- On `fulltext_unavailable`, `sourceUrl` identifies the HTML page. If the tool tried publisher XML, `jatsSourceUrl` identifies that request. A `jatsStatus` such as 403 distinguishes an HTTP error from a document with no readable body
+- Use `offset` and `limit` to page through the Markdown (20,000 characters by default). Each chunk reports `totalChars`, `remainingChars`, `hasMore` and `wordCount`
+- Available figures arrive as labelled image blocks before the text. The page where a figure’s link ends reports its `label`, `url` and `status` in `figures[]`. Images can be `attached`, `rate_limited`, `unavailable` or `skipped`. Set `includeImages: false` for text and links only. Formula images stay links
+- On `fulltext_unavailable`, `sourceUrl` identifies the HTML page. If the tool tried publisher XML, `jatsSourceUrl` identifies that request. A `jatsStatus` such as 403 distinguishes an HTTP error from a document with no readable body. A confirmed revision also carries `pdfUrl` on `fulltext_unavailable` and `rate_limited`
 - A confirmed DOI miss gives the same next steps as `biorxiv_get_preprint`
+
+---
+
+### `biorxiv_save_preprint` <sub>tool</sub>
+
+- Set `BIORXIV_SAVE_DIR` to the absolute path of an existing writable folder and start the server over stdio. HTTP clients, including the public endpoint, can use the `pdfUrl` from `biorxiv_get_preprint`
+- Pass a `doi` and optionally `server`, `version` and `filename`. A versioned link selects that revision. A bare DOI defaults to the latest revision. For example, `{"doi":"10.64898/2026.05.12.724527","version":2}` saves `10.64898_2026.05.12.724527v2.pdf`
+- Use a single filename without `/`, `\` or `..`. The tool adds `.pdf` when needed and never replaces an existing file. The folder must support hard links. Before saving, the tool checks that the PDF opens and contains a page. A successful save returns the path, filename, byte count, DOI, server, revision and its title when available
 
 ---
 
@@ -123,7 +134,7 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 bioRxiv-specific:
 
 - `BiorxivApiService` wraps `api.biorxiv.org` (details, publications, and crosswalk endpoints) and `EuropePmcService` queries Europe PMC for search results, abstracts and full text, both with retry and exponential backoff
-- `BiorxivFullTextService` extracts Markdown from publisher HTML or revision-specific JATS XML
+- `BiorxivFullTextService` extracts Markdown from publisher HTML, revision-specific JATS XML or the publisher PDF
 - Every upstream retry ladder runs on what is left of the tool call's one 50 s budget, so a hung origin ends before a client's 60 s request timeout — in a classified, retryable error, or, when the step that hung is optional, in a result that says what is missing
 - Queries `biorxiv` and `medrxiv` in parallel when `server="both"`, each result naming the server that answered; a lookup by DOI stops waiting once the server holding that DOI answers
 - Polite `User-Agent` header including a mailto address (`BIORXIV_MAILTO` env var) per Cold Spring Harbor Lab API guidelines
@@ -176,8 +187,9 @@ All configuration is validated at startup via Zod schemas in `src/config/server-
 | `BIORXIV_API_BASE_URL` | Override the bioRxiv API base URL. | `https://api.biorxiv.org` |
 | `EUROPEPMC_API_BASE_URL` | Override the EuropePMC base URL. | `https://www.ebi.ac.uk/europepmc/webservices/rest` |
 | `BIORXIV_CLAMP_LIMITS` | When `true`, a `limit` above a tool's per-call cap (search 400, published versions 100, recent 30) is served as the cap with a notice, and the schema advertises no maximum. When `false`, the cap is the schema maximum and a larger value is rejected. | `true` |
-| `BIORXIV_WEB_BASE_URL` | Override the bioRxiv website base URL for article HTML, dated link resolution, and publisher XML links. | `https://www.biorxiv.org` |
-| `MEDRXIV_WEB_BASE_URL` | Override the medRxiv website base URL for article HTML, dated link resolution, and publisher XML links. | `https://www.medrxiv.org` |
+| `BIORXIV_SAVE_DIR` | Absolute path to an existing local folder for `biorxiv_save_preprint` (stdio only). | Unset (disabled) |
+| `BIORXIV_WEB_BASE_URL` | bioRxiv origin for dated links, HTML, XML, PDFs and figures. | `https://www.biorxiv.org` |
+| `MEDRXIV_WEB_BASE_URL` | medRxiv origin for dated links, HTML, XML, PDFs and figures. | `https://www.medrxiv.org` |
 | `MCP_TRANSPORT_TYPE` | Transport: `stdio` or `http`. | `stdio` |
 | `MCP_HTTP_PORT` | HTTP server port. | `3010` |
 | `MCP_HTTP_ENDPOINT_PATH` | HTTP endpoint path. | `/mcp` |
@@ -200,7 +212,7 @@ Once a day and at shutdown, the server sends tool-call counts, failure types, la
 
 ### Local development
 
-Requires [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+).
+Requires [Bun v1.5.0](https://bun.sh/) or higher (or Node.js v24+).
 
 - **Clone and install:**
 
@@ -244,7 +256,7 @@ The image defaults to HTTP transport, stateless session mode, and logs to `/var/
 |:---|:---|
 | `src/index.ts` | `createApp()` entry point — registers tools and initializes services. |
 | `src/config` | Server-specific environment variable parsing and validation with Zod. |
-| `src/mcp-server/tools` | Tool definitions (`*.tool.ts`). Seven tools across bioRxiv and medRxiv. |
+| `src/mcp-server/tools` | Seven retrieval tools and one opt-in local PDF save tool. |
 | `src/services/biorxiv` | `BiorxivApiService` — details, publications, and crosswalk endpoint wrappers with retry. |
 | `src/services/biorxiv-fulltext` | `BiorxivFullTextService` — article retrieval, Markdown extraction and per-revision caching. |
 | `src/services/europe-pmc` | `EuropePmcService` — keyword and author search, abstracts and preprint full text. |
