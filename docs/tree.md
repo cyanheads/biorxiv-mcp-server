@@ -1,6 +1,6 @@
 # biorxiv-mcp-server - Directory Structure
 
-Generated on: 2026-12-29 04:11:54
+Generated on: 2026-12-29 04:47:01
 
 ```text
 biorxiv-mcp-server/
@@ -30,6 +30,7 @@ biorxiv-mcp-server/
 │   ├── 0.4.x/
 │   ├── 0.5.x/
 │   ├── 0.6.x/
+│   ├── 0.7.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md

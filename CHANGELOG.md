@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.0](changelog/0.7.x/0.7.0.md) — 2026-12-28
+
+Read a preprint revision with its figures and save the original PDF locally over stdio.
+
 ## [0.6.3](changelog/0.6.x/0.6.3.md) — 2026-12-20
 
 Verify Europe PMC full text against the requested revision and distinguish ambiguous dated links from outages.
